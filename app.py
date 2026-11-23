@@ -107,7 +107,8 @@ def main():
     signal.signal(signal.SIGINT, handle_signal)
     signal.signal(signal.SIGTERM, handle_signal)
 
-    # Run on localhost only; Caddy acts as external HTTPS reverse proxy
+    # Run on localhost only; Caddy acts as external HTTPS reverse proxy.
+    # threaded=True is required: in hybrid mode /router/chat calls this same process's /limits and /chat.
     app.run(host="127.0.0.1", port=config.port, threaded=True)
 
 

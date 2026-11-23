@@ -163,6 +163,114 @@ fallback:
         self.assertIn("config.example.yaml", str(ctx.exception))
 
 
+class TestHybridLocalWorker(unittest.TestCase):
+    """In hybrid mode the node's own worker is a routing target reached over loopback HTTP."""
+
+    BASE = """
+default_model: gemini-3.8-flash-high
+port: 8799
+user: selfuser
+password: selfpass
+"""
+
+    def _load(self, yaml_tail):
+        with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as f:
+            f.write(self.BASE + yaml_tail)
+            temp_path = f.name
+        try:
+            with patch("config.resolve_agy_binary", return_value="/usr/bin/agy"):
+                return load_config(temp_path)
+        finally:
+            import os
+            os.remove(temp_path)
+
+    def test_hybrid_adds_local_target(self):
+        cfg = self._load("""
+is_worker: true
+is_router: true
+workers:
+  - host: w1.example.com
+    user: u
+    password: p
+""")
+        self.assertEqual([w.clean_host for w in cfg.workers], ["local", "w1.example.com"])
+        local = cfg.workers[0]
+        self.assertEqual(local.base_url, "http://127.0.0.1:8799")
+        self.assertEqual((local.user, local.password), ("selfuser", "selfpass"))
+        self.assertEqual(cfg.workers[1].base_url, "https://w1.example.com")
+
+    def test_hybrid_without_workers_routes_to_local_only(self):
+        cfg = self._load("is_worker: true\nis_router: true\n")
+        self.assertEqual([w.clean_host for w in cfg.workers], ["local"])
+
+    def test_router_only_has_no_local_target(self):
+        cfg = self._load("""
+is_worker: false
+is_router: true
+workers:
+  - host: w1.example.com
+    user: u
+    password: p
+""")
+        self.assertEqual([w.clean_host for w in cfg.workers], ["w1.example.com"])
+
+    def test_router_only_still_requires_workers(self):
+        data = {"is_worker": False, "is_router": True, "default_model": "m", "port": 8799,
+                "user": "u", "password": "p"}
+        errors = [msg for lvl, msg in validate_config_data(data) if lvl == "ERROR"]
+        self.assertTrue(any("workers" in err.lower() for err in errors))
+
+    def test_explicit_loopback_worker_is_not_doubled(self):
+        cfg = self._load("""
+is_worker: true
+is_router: true
+workers:
+  - host: 127.0.0.1
+    user: u
+    password: p
+  - host: http://localhost:8799/
+    user: u
+    password: p
+  - host: 127.0.0.1:9000
+    user: u
+    password: p
+""")
+        self.assertEqual([w.clean_host for w in cfg.workers], ["local", "127.0.0.1:9000"])
+        data = {"is_worker": True, "is_router": True, "default_model": "m", "port": 8799,
+                "user": "u", "password": "p",
+                "workers": [{"host": "127.0.0.1", "user": "u", "password": "p"}]}
+        with patch("config.resolve_agy_binary", return_value="/usr/bin/agy"):
+            warns = [msg for lvl, msg in validate_config_data(data) if lvl == "WARN"]
+        self.assertTrue(any("this node itself" in w for w in warns))
+
+    def test_router_proxies_to_local_target_with_own_credentials(self):
+        cfg = self._load("is_worker: true\nis_router: true\n")
+        app = Flask(__name__)
+        app.register_blueprint(create_router_blueprint(cfg.workers, default_model=cfg.default_model))
+        local = cfg.workers[0]
+        status = WorkerStatus(target=local, is_online=True, status_code=200, gemini_weekly=1.0, gemini_5h=0.9)
+        resp = MagicMock(status_code=200, content=b'{"status": "SUCCESS"}',
+                         headers={"Content-Type": "application/json"})
+        with patch("router.poll_worker_limits", return_value=status), \
+                patch("requests.post", return_value=resp) as post:
+            res = app.test_client().post("/router/chat", json={"prompt": "hi"})
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.headers.get("X-Routed-Worker"), "local")
+        self.assertEqual(post.call_args.args[0], "http://127.0.0.1:8799/chat")
+        self.assertEqual(post.call_args.kwargs["auth"], ("selfuser", "selfpass"))
+
+    def test_poll_local_limits_uses_loopback_url(self):
+        from router import poll_worker_limits
+        local = WorkerTarget("local", "selfuser", "selfpass", url="http://127.0.0.1:8799")
+        resp = MagicMock(status_code=200)
+        resp.json.return_value = {"groups": {"gemini": {"weekly_remaining": 0.5, "five_hour_remaining": 0.4}}}
+        with patch("requests.get", return_value=resp) as get:
+            st = poll_worker_limits(local)
+        self.assertTrue(st.is_online)
+        self.assertEqual(get.call_args.args[0], "http://127.0.0.1:8799/limits")
+        self.assertEqual(get.call_args.kwargs["auth"], ("selfuser", "selfpass"))
+
+
 class TestQuotaParsing(unittest.TestCase):
     def test_parse_quota_data_normal(self):
         sample_json = {

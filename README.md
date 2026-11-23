@@ -15,7 +15,7 @@ It allows you to expose local `agy` non-interactive CLI runs over secure HTTPS a
 - **Router** (`is_worker: false`, `is_router: true`):
   Acts as an intelligent reverse proxy. When receiving a prompt at `/router/chat`, it polls the `/limits` of all configured workers in parallel, checks remaining weekly and 5-hour quotas, and forwards the prompt to the worker with the highest remaining quota for the requested model group. If the picked worker refuses or no worker has quota, it automatically routes to the configured fallback API.
 - **Hybrid** (`is_worker: true`, `is_router: true`):
-  Acts simultaneously as a local worker and as a load-balancing router.
+  Acts simultaneously as a local worker and as a load-balancing router. The local `agy` automatically takes part in routing as one more worker named `local` (reached at `http://127.0.0.1:<port>` with this node's own `user`/`password`), so it needs no domain or Caddy vhost, and `workers` may even be empty. A `127.0.0.1`/`localhost` entry in `workers` pointing at this node is ignored as a duplicate. Do not list this node's own public domain in `workers`: it would be counted twice.
 
 ```
                     Client Application

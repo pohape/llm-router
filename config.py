@@ -20,11 +20,17 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_CONFIG_PATH = os.path.join(BASE_DIR, CONFIG_FILENAME)
 
 
+LOCAL_WORKER_NAME = "local"
+LOOPBACK_HOSTS = ("127.0.0.1", "localhost")
+
+
 @dataclass
 class WorkerTarget:
     host: str
     user: str
     password: str
+    # Full base URL; None means https://<clean_host>. Only the hybrid node's own worker sets it.
+    url: Optional[str] = None
 
     @property
     def clean_host(self) -> str:
@@ -38,8 +44,19 @@ class WorkerTarget:
 
     @property
     def base_url(self) -> str:
-        """Returns standard https URL."""
-        return f"https://{self.clean_host}"
+        """`url` if set, otherwise the standard https URL."""
+        return self.url or f"https://{self.clean_host}"
+
+
+def is_self_host(clean_host: str, port: int) -> bool:
+    """Whether a configured worker host is this node itself (loopback, no port or our own port)."""
+    name, _, host_port = clean_host.partition(":")
+    return name.lower() in LOOPBACK_HOSTS and host_port in ("", str(port))
+
+
+def local_worker_target(port: int, user: str, password: str) -> WorkerTarget:
+    """This node's own worker, reached over plain HTTP on loopback with the app's own credentials."""
+    return WorkerTarget(host=LOCAL_WORKER_NAME, user=user, password=password, url=f"http://127.0.0.1:{port}")
 
 
 @dataclass
@@ -266,8 +283,17 @@ def validate_config_data(data: Dict[str, Any]) -> List[Tuple[str, str]]:
         else:
             results.append(("OK", f"Router default model: '{default_model.strip()}'"))
 
+        if worker_val:
+            results.append((
+                "OK",
+                f"Hybrid: the local worker joins routing as '{LOCAL_WORKER_NAME}'"
+                f" (http://127.0.0.1:{port}).",
+            ))
+
         workers = data.get("workers")
-        if not isinstance(workers, list) or len(workers) == 0:
+        if worker_val and not workers:
+            pass  # hybrid: the local worker alone is a valid target list
+        elif not isinstance(workers, list) or len(workers) == 0:
             results.append((
                 "ERROR",
                 "Router mode is enabled, but 'workers' list is missing or"
@@ -300,6 +326,13 @@ def validate_config_data(data: Dict[str, Any]) -> List[Tuple[str, str]]:
                             f"Worker #{idx + 1} duplicate host: '{clean_h}'.",
                         ))
                     seen_hosts.add(clean_h)
+
+                    if worker_val and is_self_host(clean_h, port):
+                        results.append((
+                            "WARN",
+                            f"Worker #{idx + 1} '{clean_h}' is this node itself;"
+                            " ignored, the local worker is added automatically.",
+                        ))
 
                     if "example.com" in clean_h:
                         results.append((
@@ -407,25 +440,37 @@ def load_config(path: Optional[str] = None) -> AppConfig:
         error_lines = "\n".join(f" - {err}" for err in errors)
         raise ValueError(f"Configuration validation failed:\n{error_lines}")
 
+    is_worker = bool(parse_bool(data.get("is_worker")))
+    is_router = bool(parse_bool(data.get("is_router")))
+    port = int(data.get("port", 8741))
+    user = str(data.get("user"))
+    password = str(data.get("password"))
+    hybrid = is_worker and is_router
+
     workers_list: List[WorkerTarget] = []
+    if hybrid:
+        workers_list.append(local_worker_target(port, user, password))
     if data.get("workers") and isinstance(data["workers"], list):
         for w in data["workers"]:
             if isinstance(w, dict) and w.get("host"):
-                workers_list.append(WorkerTarget(
+                target = WorkerTarget(
                     host=str(w.get("host")),
                     user=str(w.get("user", "")),
                     password=str(w.get("password", ""))
-                ))
+                )
+                if hybrid and is_self_host(target.clean_host, port):
+                    continue  # already present as the local worker
+                workers_list.append(target)
 
     raw_default_model = data.get("default_model")
     default_model = str(raw_default_model).strip() if raw_default_model else None
 
     return AppConfig(
-        is_worker=bool(parse_bool(data.get("is_worker"))),
-        is_router=bool(parse_bool(data.get("is_router"))),
-        port=int(data.get("port", 8741)),
-        user=str(data.get("user")),
-        password=str(data.get("password")),
+        is_worker=is_worker,
+        is_router=is_router,
+        port=port,
+        user=user,
+        password=password,
         default_model=default_model,
         workers=workers_list,
         fallback=_parse_fallback_config(data),
