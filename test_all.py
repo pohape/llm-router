@@ -791,6 +791,59 @@ class TestFallbackAPI(unittest.TestCase):
             self.assertEqual(payload.get("reasoning_effort"), "high")
 
 
+class TestFallbackServiceTier(unittest.TestCase):
+    """fallback.service_tier: sent verbatim, one retry without it on HTTP 429, served tier reported."""
+
+    @staticmethod
+    def _resp(status, body):
+        r = MagicMock()
+        r.status_code = status
+        r.json.return_value = body
+        r.text = json.dumps(body)
+        return r
+
+    def test_tier_is_not_sent_when_not_configured(self):
+        ok = self._resp(200, {"choices": [{"message": {"content": "ok"}}]})
+        with patch("fallback.requests.post", return_value=ok) as mock_post:
+            call_openai_fallback("test", FallbackConfig(api_key="sk-test"))
+        self.assertNotIn("service_tier", mock_post.call_args.kwargs["json"])
+
+    def test_tier_is_sent_and_served_tier_reported(self):
+        ok = self._resp(200, {"choices": [{"message": {"content": "ok"}}], "service_tier": "flex"})
+        with patch("fallback.requests.post", return_value=ok) as mock_post:
+            result = call_openai_fallback("test", FallbackConfig(api_key="sk-test", service_tier="flex"))
+        self.assertEqual(mock_post.call_count, 1)
+        self.assertEqual(mock_post.call_args.kwargs["json"]["service_tier"], "flex")
+        self.assertEqual(result["service_tier"], "flex")
+
+    def test_429_on_tier_retries_once_on_default_tier(self):
+        busy = self._resp(429, {"error": {"message": "Resource unavailable"}})
+        ok = self._resp(200, {"choices": [{"message": {"content": "ok"}}], "service_tier": "default"})
+        sent = []
+        def post(url, headers, json, timeout):
+            sent.append(dict(json))
+            return busy if len(sent) == 1 else ok
+        with patch("fallback.requests.post", side_effect=post):
+            result = call_openai_fallback("test", FallbackConfig(api_key="sk-test", service_tier="flex"))
+        self.assertEqual([p.get("service_tier") for p in sent], ["flex", None])
+        self.assertEqual(result["service_tier"], "default")
+
+    def test_429_on_retry_is_an_error(self):
+        busy = self._resp(429, {"error": {"message": "Rate limit exceeded"}})
+        with patch("fallback.requests.post", return_value=busy) as mock_post:
+            with self.assertRaises(FallbackError) as ctx:
+                call_openai_fallback("test", FallbackConfig(api_key="sk-test", service_tier="flex"))
+        self.assertEqual(mock_post.call_count, 2)
+        self.assertIn("429", ctx.exception.message)
+
+    def test_429_without_tier_is_not_retried(self):
+        busy = self._resp(429, {"error": {"message": "Rate limit exceeded"}})
+        with patch("fallback.requests.post", return_value=busy) as mock_post:
+            with self.assertRaises(FallbackError):
+                call_openai_fallback("test", FallbackConfig(api_key="sk-test"))
+        self.assertEqual(mock_post.call_count, 1)
+
+
 class TestRouterFallbackIntegration(unittest.TestCase):
     """Group C: Router + fallback integration tests."""
 

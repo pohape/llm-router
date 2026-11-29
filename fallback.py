@@ -37,6 +37,7 @@ class FallbackConfig:
     timeout: int = DEFAULT_TIMEOUT
     reasoning_effort: Optional[str] = None
     max_tokens: Optional[int] = None
+    service_tier: Optional[str] = None
 
 
 def normalize_usage(raw_usage: Optional[Dict[str, Any]]) -> Dict[str, Any]:
@@ -119,6 +120,27 @@ def schema_is_strict_compatible(schema: Any) -> bool:
     return all(schema_is_strict_compatible(c) for c in children)
 
 
+def _post(url: str, headers: Dict[str, str], payload: Dict[str, Any], timeout: int) -> requests.Response:
+    """POST to the fallback API; transport failures become FallbackError (timeout 504, others 502)."""
+    try:
+        return requests.post(url, headers=headers, json=payload, timeout=timeout)
+    except requests.exceptions.Timeout:
+        raise FallbackError(
+            f"Fallback API timed out after {timeout}s",
+            status_code=504
+        )
+    except requests.exceptions.ConnectionError as e:
+        raise FallbackError(
+            f"Fallback API connection error: {e}",
+            status_code=502
+        )
+    except requests.exceptions.RequestException as e:
+        raise FallbackError(
+            f"Fallback API request error: {e}",
+            status_code=502
+        )
+
+
 def call_openai_fallback(
     prompt: str,
     config: FallbackConfig,
@@ -178,28 +200,22 @@ def call_openai_fallback(
         }
 
     logger.info(
-        "Calling fallback API: url=%s, model=%s, prompt_len=%d, timeout=%ds, effort=%s",
-        url, config.model, len(prompt), effective_timeout, effective_effort
+        "Calling fallback API: url=%s, model=%s, prompt_len=%d, timeout=%ds, effort=%s, service_tier=%s",
+        url, config.model, len(prompt), effective_timeout, effective_effort, config.service_tier
     )
 
+    if config.service_tier:
+        payload["service_tier"] = config.service_tier
+
     start_time = time.time()
-    try:
-        resp = requests.post(url, headers=headers, json=payload, timeout=effective_timeout)
-    except requests.exceptions.Timeout:
-        raise FallbackError(
-            f"Fallback API timed out after {effective_timeout}s",
-            status_code=504
-        )
-    except requests.exceptions.ConnectionError as e:
-        raise FallbackError(
-            f"Fallback API connection error: {e}",
-            status_code=502
-        )
-    except requests.exceptions.RequestException as e:
-        raise FallbackError(
-            f"Fallback API request error: {e}",
-            status_code=502
-        )
+    resp = _post(url, headers, payload, effective_timeout)
+    if resp.status_code == 429 and config.service_tier:
+        # A tier with spare-capacity semantics (OpenAI Flex) answers 429 when it has no capacity right now:
+        # one retry on the provider's default tier, so the call is answered (at the default price) instead of lost.
+        logger.warning("Fallback API answered 429 on service_tier=%s; retrying once on the default tier",
+                       config.service_tier)
+        payload.pop("service_tier")
+        resp = _post(url, headers, payload, effective_timeout)
 
     duration_seconds = round(time.time() - start_time, 4)
 
@@ -257,8 +273,9 @@ def call_openai_fallback(
     normalized_usage = normalize_usage(data.get("usage"))
 
     logger.info(
-        "Fallback API success: model=%s, duration=%.2fs, total_tokens=%d, thinking_tokens=%d",
+        "Fallback API success: model=%s, service_tier=%s, duration=%.2fs, total_tokens=%d, thinking_tokens=%d",
         data.get("model", config.model),
+        data.get("service_tier"),
         duration_seconds,
         normalized_usage["total_tokens"],
         normalized_usage["thinking_tokens"]
@@ -273,6 +290,9 @@ def call_openai_fallback(
         "source": "openai-fallback",
         "usage": normalized_usage,
     }
+    if data.get("service_tier"):
+        # The tier the provider actually served (it may differ from the requested one); prices differ per tier.
+        result["service_tier"] = data["service_tier"]
     if structured_output is not None:
         result["structured_output"] = structured_output
     return result

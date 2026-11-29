@@ -183,6 +183,15 @@ def _validate_fallback_config(data: Dict[str, Any]) -> List[Tuple[str, str]]:
     else:
         results.append(("OK", "Fallback reasoning_effort: not configured (model default)"))
 
+    raw_tier = fallback.get("service_tier")
+    if raw_tier is not None:
+        if isinstance(raw_tier, str) and raw_tier.strip():
+            results.append(("OK", f"Fallback service_tier: '{raw_tier.strip()}' (one retry on the default tier on HTTP 429)"))
+        else:
+            results.append(("ERROR", f"'fallback.service_tier' must be a non-empty string (got: {repr(raw_tier)})"))
+    else:
+        results.append(("OK", "Fallback service_tier: not sent (provider default)"))
+
     return results
 
 
@@ -405,6 +414,9 @@ def _parse_fallback_config(data: Dict[str, Any]) -> Optional[FallbackConfig]:
         if clean_eff in VALID_REASONING_EFFORTS:
             reasoning_effort = clean_eff
 
+    raw_tier = fallback.get("service_tier")
+    service_tier = raw_tier.strip() if isinstance(raw_tier, str) and raw_tier.strip() else None
+
     return FallbackConfig(
         api_key=api_key_val.strip(),
         base_url=base_url,
@@ -412,6 +424,7 @@ def _parse_fallback_config(data: Dict[str, Any]) -> Optional[FallbackConfig]:
         timeout=timeout,
         reasoning_effort=reasoning_effort,
         max_tokens=max_tokens,
+        service_tier=service_tier,
     )
 
 

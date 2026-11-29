@@ -43,4 +43,5 @@ fallback:
   # Seconds; high effort answers can take minutes (up to ~200 s observed). Max 600.
   # The fallback's own budget: not reduced by a request's `timeout` nor by time spent on workers.
   timeout: 600
+  # service_tier: flex  # Optional, sent verbatim (OpenAI Flex: half price, slower); HTTP 429 → one retry on the default tier.
   # max_tokens: 16384  # Optional output token limit. Omit to use model's natural default.
