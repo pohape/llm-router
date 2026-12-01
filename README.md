@@ -27,7 +27,7 @@ It allows you to expose local `agy` non-interactive CLI runs over secure HTTPS a
                             ▼
                   llm-router (Router mode)
                    ├── 1. Polls all workers concurrently (/limits)
-                   ├── 2. Filters out exhausted quotas (weekly <= 0.001)
+                   ├── 2. Filters out exhausted quotas (weekly or 5h <= 0.001)
                    ├── 3. Selects best server (fewest calls in flight, then highest 5h quota)
                    └── 4. Proxies request to that one worker (refusal → fallback)
                             │

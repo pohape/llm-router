@@ -116,7 +116,8 @@ def select_best_workers(
     Criteria:
     1. Worker must be online (status_code == 200)
     2. Weekly quota remaining must be > 0.001
-    3. Sorted descending by 5-hour remaining quota, with randomized tie-breaking for equal quotas
+    3. 5-hour quota remaining must be > 0.001
+    4. Sorted descending by 5-hour remaining quota, with randomized tie-breaking for equal quotas
     """
     eligible: List[Tuple[WorkerStatus, float]] = []
 
@@ -136,6 +137,15 @@ def select_best_workers(
             logger.info(
                 "Skipping worker %s: weekly quota exhausted (%.2f%%)",
                 ws.target.clean_host, weekly * 100
+            )
+            continue
+
+        # A worker with no 5h quota refuses the call with 429 (agy "Individual quota reached") and the
+        # request goes to the paid fallback, though another worker still has quota: skip it.
+        if five_hour <= 0.001:
+            logger.info(
+                "Skipping worker %s: 5h quota exhausted (%.2f%%)",
+                ws.target.clean_host, five_hour * 100
             )
             continue
 

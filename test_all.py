@@ -335,6 +335,14 @@ class TestRouterLogic(unittest.TestCase):
         self.assertEqual(ranked[0][0].target.clean_host, "llm3.example.com")
         self.assertEqual(ranked[1][0].target.clean_host, "llm2.example.com")
 
+    def test_select_best_workers_skips_exhausted_five_hour_quota(self):
+        idle = WorkerStatus(target=WorkerTarget("llm1.example.com", "u", "p"), is_online=True, status_code=200,
+                            gemini_weekly=0.7, gemini_5h=0.0)
+        busy = WorkerStatus(target=WorkerTarget("llm2.example.com", "u", "p"), is_online=True, status_code=200,
+                            gemini_weekly=0.8, gemini_5h=0.3)
+        ranked = select_best_workers([idle, busy], quota_group="gemini")
+        self.assertEqual(["llm2.example.com"], [w.target.clean_host for w, _ in ranked])
+
 
 class TestHTTPAuthAndEndpoints(unittest.TestCase):
     def test_http_auth_and_health(self):
