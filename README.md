@@ -121,7 +121,7 @@ is_worker: false
 is_router: true
 
 # Default agy model for incoming prompts (required when is_router: true)
-default_model: gemini-3.8-flash-high
+default_model: Gemini 4 Hydrogen (High)
 
 # Server port and credentials
 port: 8741
@@ -232,7 +232,7 @@ curl -X POST https://llm1.example.com/chat \
   -H "Content-Type: application/json" \
   -d '{
     "prompt": "Explain quantum superposition in two sentences",
-    "model": "gemini-3.8-flash-high",
+    "model": "Gemini 4 Hydrogen (High)",
     "effort": "low",
     "timeout": 120
   }'
@@ -265,7 +265,7 @@ This is not configurable. `--dangerously-skip-permissions` is never passed.
 Optional `json_schema` (a JSON object whose root has `"type": "object"`) is passed to `agy --json-schema`. The validated result arrives in the `structured_output` field (`response` carries the same JSON as text). Other schemas are refused with HTTP 400. When agy ends such a run without invoking the model (status `SUCCESS`, no `structured_output`, `usage.input_tokens` 0, or without a token count the stderr warning `run ended with no output`), the worker repeats the same agy call once within the request's remaining `timeout` and logs the empty run at WARNING with `retry=1`; a second empty run is returned as is. The router forwards the field to workers unchanged and refuses with HTTP 400 a schema that is not valid JSON Schema (draft 2020-12) or has a `$ref` that does not resolve inside the schema. A worker's 2xx answer counts only if it carries a `structured_output` valid against the schema; otherwise (status `SUCCESS` without the field included) the router logs one line with the worker, its status and the reason, and goes to the fallback (HTTP 502 without one). The OpenAI-compatible fallback sends it as Chat Completions structured output (`response_format: {"type": "json_schema", "json_schema": {"name", "schema", "strict"}}`), always with `strict: true`, so the answer is guaranteed to match the schema; therefore the router refuses with HTTP 400 any schema in which some object does not set `additionalProperties: false` or does not list all its properties in `required` (OpenAI's strict-mode requirement); the parsed object comes back in `structured_output` the same way, and an answer that is not a JSON object is an error (HTTP 502).
 ```bash
 curl -X POST https://llm1.example.com/chat -u admin:password -H "Content-Type: application/json" \
-  -d '{"prompt": "Suggest two MA configs", "model": "gemini-3.8-flash-low",
+  -d '{"prompt": "Suggest two MA configs", "model": "Gemini 4 Hydrogen (Low)",
        "json_schema": {"type": "object", "properties": {"notes": {"type": "string"}}, "required": ["notes"]}}'
 ```
 
@@ -282,7 +282,7 @@ Response:
 {
   "total_workers": 2,
   "online_workers": 2,
-  "default_model": "gemini-3.8-flash-high",
+  "default_model": "Gemini 4 Hydrogen (High)",
   "fallback_configured": true,
   "fallback_model": "gpt-4o-mini",
   "fallback_reasoning_effort": "medium",
@@ -319,7 +319,7 @@ curl -X POST https://llm-router.example.com/router/chat \
   -H "Content-Type: application/json" \
   -d '{
     "prompt": "Write a short haiku about routers",
-    "model": "gemini-3.8-flash-high",
+    "model": "Gemini 4 Hydrogen (High)",
     "effort": "medium"
   }'
 ```

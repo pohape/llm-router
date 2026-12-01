@@ -58,7 +58,7 @@ class TestConfig(unittest.TestCase):
         data = {
             "is_worker": False,
             "is_router": True,
-            "default_model": "gemini-3.8-flash-high",
+            "default_model": "Gemini 4 Hydrogen (High)",
             "port": 8741,
             "user": "admin",
             "password": "changeme",
@@ -96,7 +96,7 @@ class TestYAMLLoading(unittest.TestCase):
         yaml_content = """
 is_worker: false
 is_router: true
-default_model: gemini-3.8-flash-high
+default_model: Gemini 4 Hydrogen (High)
 port: 8741
 user: testuser
 password: testpass
@@ -120,7 +120,7 @@ fallback:
             self.assertTrue(cfg.is_router)
             self.assertEqual(cfg.user, "testuser")
             self.assertEqual(cfg.password, "testpass")
-            self.assertEqual(cfg.default_model, "gemini-3.8-flash-high")
+            self.assertEqual(cfg.default_model, "Gemini 4 Hydrogen (High)")
             self.assertEqual(len(cfg.workers), 1)
             self.assertEqual(cfg.workers[0].clean_host, "w1.example.com")
             self.assertIsNotNone(cfg.fallback)
@@ -167,7 +167,7 @@ class TestHybridLocalWorker(unittest.TestCase):
     """In hybrid mode the node's own worker is a routing target reached over loopback HTTP."""
 
     BASE = """
-default_model: gemini-3.8-flash-high
+default_model: Gemini 4 Hydrogen (High)
 port: 8799
 user: selfuser
 password: selfpass
@@ -311,7 +311,7 @@ class TestQuotaParsing(unittest.TestCase):
 
 class TestRouterLogic(unittest.TestCase):
     def test_get_model_quota_group(self):
-        self.assertEqual(get_model_quota_group("gemini-3.8-flash-high"), "gemini")
+        self.assertEqual(get_model_quota_group("Gemini 4 Hydrogen (High)"), "gemini")
         self.assertEqual(get_model_quota_group("Gemini-2.5-pro"), "gemini")
         self.assertEqual(get_model_quota_group("claude-sonnet-4"), "claude_gpt")
         self.assertEqual(get_model_quota_group("gpt-4o"), "claude_gpt")
@@ -428,7 +428,7 @@ AGY_ERROR: {"short_error":"RESOURCE_EXHAUSTED"}
         w1 = WorkerTarget("worker1.example.com", "u", "p")
         w2 = WorkerTarget("worker2.example.com", "u", "p")
 
-        bp = create_router_blueprint([w1, w2], default_model="gemini-3.8-flash-high")
+        bp = create_router_blueprint([w1, w2], default_model="Gemini 4 Hydrogen (High)")
         app.register_blueprint(bp)
         client = app.test_client()
 
@@ -454,7 +454,7 @@ AGY_ERROR: {"short_error":"RESOURCE_EXHAUSTED"}
                     return mock_resp
 
             with patch("requests.post", side_effect=mock_post):
-                res = client.post("/router/chat", json={"prompt": "test prompt", "model": "gemini-3.8-flash-high"})
+                res = client.post("/router/chat", json={"prompt": "test prompt", "model": "Gemini 4 Hydrogen (High)"})
                 self.assertEqual(res.status_code, 502)
                 self.assertIn("worker1.example.com returned HTTP 502", res.get_json()["worker_error"])
                 self.assertEqual(posted, ["https://worker1.example.com/chat"])
@@ -465,7 +465,7 @@ AGY_ERROR: {"short_error":"RESOURCE_EXHAUSTED"}
         w1 = WorkerTarget("worker1.example.com", "u", "p")
         w2 = WorkerTarget("worker2.example.com", "u", "p")
 
-        bp = create_router_blueprint([w1, w2], default_model="gemini-3.8-flash-high")
+        bp = create_router_blueprint([w1, w2], default_model="Gemini 4 Hydrogen (High)")
         app.register_blueprint(bp)
         client = app.test_client()
 
@@ -490,7 +490,7 @@ AGY_ERROR: {"short_error":"RESOURCE_EXHAUSTED"}
                     return mock_resp
 
             with patch("requests.post", side_effect=mock_post):
-                res = client.post("/router/chat", json={"prompt": "hello", "model": "gemini-3.8-flash-high"})
+                res = client.post("/router/chat", json={"prompt": "hello", "model": "Gemini 4 Hydrogen (High)"})
                 self.assertEqual(res.status_code, 502)
                 self.assertIn("HTTP 429", res.get_json()["worker_error"])
                 self.assertEqual(posted, ["https://worker1.example.com/chat"])
@@ -503,7 +503,7 @@ class TestFallbackConfig(unittest.TestCase):
         data = {
             "is_worker": False, "is_router": True, "port": 8741,
             "user": "u", "password": "p",
-            "default_model": "gemini-3.8-flash-high",
+            "default_model": "Gemini 4 Hydrogen (High)",
             "workers": [{"host": "w.example.com", "user": "u", "password": "p"}],
             "fallback": {
                 "enabled": True,
@@ -585,7 +585,7 @@ class TestFallbackConfig(unittest.TestCase):
             data = {
                 "is_worker": False, "is_router": True, "port": 8741,
                 "user": "u", "password": "p",
-                "default_model": "gemini-3.8-flash-high",
+                "default_model": "Gemini 4 Hydrogen (High)",
                 "workers": [{"host": "w.example.com", "user": "u", "password": "p"}],
                 "fallback": {"enabled": True, "api_key": "sk-real-1234", "reasoning_effort": eff}
             }
@@ -597,7 +597,7 @@ class TestFallbackConfig(unittest.TestCase):
         data = {
             "is_worker": False, "is_router": True, "port": 8741,
             "user": "u", "password": "p",
-            "default_model": "gemini-3.8-flash-high",
+            "default_model": "Gemini 4 Hydrogen (High)",
             "workers": [{"host": "w.example.com", "user": "u", "password": "p"}],
             "fallback": {"enabled": True, "api_key": "sk-real-1234", "reasoning_effort": "extreme"}
         }
@@ -853,7 +853,7 @@ class TestRouterFallbackIntegration(unittest.TestCase):
             model="gpt-4o-mini", timeout=30, max_tokens=1024
         )
 
-    def _make_app_with_fallback(self, workers, fallback_config=None, default_model="gemini-3.8-flash-high"):
+    def _make_app_with_fallback(self, workers, fallback_config=None, default_model="Gemini 4 Hydrogen (High)"):
         app = Flask(__name__)
         bp = create_router_blueprint(workers, default_model=default_model, fallback_config=fallback_config)
         app.register_blueprint(bp)
@@ -872,7 +872,7 @@ class TestRouterFallbackIntegration(unittest.TestCase):
         fb_result = {"status": "SUCCESS", "response": "From fallback", "source": "openai-fallback", "model": "gpt-4o-mini"}
         with patch("router.poll_worker_limits", side_effect=[s1, s2]):
             with patch("router.call_openai_fallback", return_value=fb_result):
-                res = client.post("/router/chat", json={"prompt": "test", "model": "gemini-3.8-flash-high"})
+                res = client.post("/router/chat", json={"prompt": "test", "model": "Gemini 4 Hydrogen (High)"})
                 self.assertEqual(res.status_code, 200)
                 self.assertEqual(res.get_json()["source"], "openai-fallback")
                 self.assertEqual(res.headers.get("X-Routed-Worker"), "openai-fallback")
@@ -891,7 +891,7 @@ class TestRouterFallbackIntegration(unittest.TestCase):
         fb_result = {"status": "SUCCESS", "response": "Fallback OK", "source": "openai-fallback"}
         with patch("router.poll_worker_limits", side_effect=[s1, s2]):
             with patch("router.call_openai_fallback", return_value=fb_result):
-                res = client.post("/router/chat", json={"prompt": "test", "model": "gemini-3.8-flash-high"})
+                res = client.post("/router/chat", json={"prompt": "test", "model": "Gemini 4 Hydrogen (High)"})
                 self.assertEqual(res.status_code, 200)
                 self.assertEqual(res.get_json()["source"], "openai-fallback")
 
@@ -1058,7 +1058,7 @@ class TestRouterFallbackEdgeCases(unittest.TestCase):
         w1 = WorkerTarget("w1.example.com", "u", "p")
         fb = FallbackConfig(api_key="sk-test")
         app = Flask(__name__)
-        bp = create_router_blueprint([w1], default_model="gemini-3.8-flash-high", fallback_config=fb)
+        bp = create_router_blueprint([w1], default_model="Gemini 4 Hydrogen (High)", fallback_config=fb)
         app.register_blueprint(bp)
         client = app.test_client()
 
@@ -1068,13 +1068,13 @@ class TestRouterFallbackEdgeCases(unittest.TestCase):
             self.assertEqual(res.status_code, 200)
             data = res.get_json()
             self.assertTrue(data["fallback_configured"])
-            self.assertEqual(data["default_model"], "gemini-3.8-flash-high")
+            self.assertEqual(data["default_model"], "Gemini 4 Hydrogen (High)")
 
     def test_router_status_without_fallback(self):
         """D4: /router/status shows fallback_configured: false."""
         w1 = WorkerTarget("w1.example.com", "u", "p")
         app = Flask(__name__)
-        bp = create_router_blueprint([w1], default_model="gemini-3.8-flash-high", fallback_config=None)
+        bp = create_router_blueprint([w1], default_model="Gemini 4 Hydrogen (High)", fallback_config=None)
         app.register_blueprint(bp)
         client = app.test_client()
 
@@ -1084,7 +1084,7 @@ class TestRouterFallbackEdgeCases(unittest.TestCase):
             self.assertEqual(res.status_code, 200)
             data = res.get_json()
             self.assertFalse(data["fallback_configured"])
-            self.assertEqual(data["default_model"], "gemini-3.8-flash-high")
+            self.assertEqual(data["default_model"], "Gemini 4 Hydrogen (High)")
 
 
 class TestRouterModelForwardingAndValidation(unittest.TestCase):
@@ -1099,7 +1099,7 @@ class TestRouterModelForwardingAndValidation(unittest.TestCase):
     def test_router_injects_default_model_when_omitted(self):
         app = Flask(__name__)
         w1 = WorkerTarget("w1.example.com", "u", "p")
-        bp = create_router_blueprint([w1], default_model="gemini-3.8-flash-high")
+        bp = create_router_blueprint([w1], default_model="Gemini 4 Hydrogen (High)")
         app.register_blueprint(bp)
         client = app.test_client()
 
@@ -1119,12 +1119,12 @@ class TestRouterModelForwardingAndValidation(unittest.TestCase):
                 res = client.post("/router/chat", json={"prompt": "test prompt without model"})
                 self.assertEqual(res.status_code, 200)
                 self.assertEqual(len(forwarded_bodies), 1)
-                self.assertEqual(forwarded_bodies[0]["model"], "gemini-3.8-flash-high")
+                self.assertEqual(forwarded_bodies[0]["model"], "Gemini 4 Hydrogen (High)")
 
     def test_router_preserves_custom_model(self):
         app = Flask(__name__)
         w1 = WorkerTarget("w1.example.com", "u", "p")
-        bp = create_router_blueprint([w1], default_model="gemini-3.8-flash-high")
+        bp = create_router_blueprint([w1], default_model="Gemini 4 Hydrogen (High)")
         app.register_blueprint(bp)
         client = app.test_client()
 
@@ -1341,7 +1341,7 @@ class TestWorkerSpread(unittest.TestCase):
 
     def _make(self, statuses):
         app = Flask(__name__)
-        bp = create_router_blueprint([s.target for s in statuses], default_model="gemini-3.8-flash-low")
+        bp = create_router_blueprint([s.target for s in statuses], default_model="Gemini 4 Hydrogen (Low)")
         app.register_blueprint(bp)
         by_host = {s.target.clean_host: s for s in statuses}
         poll = patch("router.poll_worker_limits", side_effect=lambda w, timeout=4.0: by_host[w.clean_host])
@@ -1439,7 +1439,7 @@ class TestRouterFallbackShape(unittest.TestCase):
         w1 = WorkerTarget("w1.example.com", "u", "p")
         fb = FallbackConfig(api_key="sk-test", model="gpt-6-luna", reasoning_effort="high", timeout=600)
         app = Flask(__name__)
-        app.register_blueprint(create_router_blueprint([w1], default_model="gemini-3.8-flash-low",
+        app.register_blueprint(create_router_blueprint([w1], default_model="Gemini 4 Hydrogen (Low)",
                                                        fallback_config=fb))
         status = WorkerStatus(target=w1, is_online=True, status_code=200, gemini_weekly=1.0, gemini_5h=1.0)
         calls = []
@@ -1466,7 +1466,7 @@ class TestRouterFallbackShape(unittest.TestCase):
         return res, fallback_calls[0]
 
     def test_json_schema_reaches_openai_and_structured_output_returns(self):
-        res, call = self._call({"prompt": "p", "model": "gemini-3.8-flash-medium", "json_schema": self.SCHEMA})
+        res, call = self._call({"prompt": "p", "model": "Gemini 4 Hydrogen (Medium)", "json_schema": self.SCHEMA})
         self.assertEqual(call["json"]["response_format"], {
             "type": "json_schema",
             "json_schema": {"name": "response", "schema": self.SCHEMA, "strict": True}})
@@ -1477,12 +1477,12 @@ class TestRouterFallbackShape(unittest.TestCase):
         self.assertEqual(data["usage"]["cache_read_tokens"], 4)
 
     def test_fallback_effort_is_config_high_for_gemini_medium(self):
-        res, call = self._call({"prompt": "p", "model": "gemini-3.8-flash-medium", "effort": "medium"})
+        res, call = self._call({"prompt": "p", "model": "Gemini 4 Hydrogen (Medium)", "effort": "medium"})
         self.assertEqual(call["json"]["reasoning_effort"], "high")
         self.assertEqual(call["json"]["model"], "gpt-6-luna")
 
     def test_fallback_gets_its_own_full_timeout(self):
-        res, call = self._call({"prompt": "p", "model": "gemini-3.8-flash-medium", "timeout": 30})
+        res, call = self._call({"prompt": "p", "model": "Gemini 4 Hydrogen (Medium)", "timeout": 30})
         self.assertEqual(call["timeout"], 600)
 
     def test_non_strict_schema_is_refused_before_any_call(self):
@@ -1496,7 +1496,7 @@ class TestRouterFallbackShape(unittest.TestCase):
         self.assertFalse(schema_is_strict_compatible(nested_loose))
         app = Flask(__name__)
         app.register_blueprint(create_router_blueprint([WorkerTarget("w1.example.com", "u", "p")],
-                                                       default_model="gemini-3.8-flash-low",
+                                                       default_model="Gemini 4 Hydrogen (Low)",
                                                        fallback_config=FallbackConfig(api_key="sk-test")))
         with patch("requests.post") as post, patch("router.poll_worker_limits") as poll:
             res = app.test_client().post("/router/chat", json={"prompt": "p", "json_schema": loose})
@@ -1535,7 +1535,7 @@ class TestWorkerEmptyStructuredOutput(unittest.TestCase):
         by_host = {s.target.clean_host: s for s in statuses}
         fb = FallbackConfig(api_key="sk-test", model="gpt-6-luna", reasoning_effort="high", timeout=600)
         app = Flask(__name__)
-        bp = create_router_blueprint([s.target for s in statuses], default_model="gemini-3.8-flash-low",
+        bp = create_router_blueprint([s.target for s in statuses], default_model="Gemini 4 Hydrogen (Low)",
                                      fallback_config=fb if fallback else None)
         app.register_blueprint(bp)
         posted = []
@@ -1609,7 +1609,7 @@ class TestWorkerEmptyStructuredOutput(unittest.TestCase):
         self.assertTrue(schema_is_strict_compatible(bad))
         app = Flask(__name__)
         app.register_blueprint(create_router_blueprint([WorkerTarget("w1.example.com", "u", "p")],
-                                                       default_model="gemini-3.8-flash-low"))
+                                                       default_model="Gemini 4 Hydrogen (Low)"))
         with patch("requests.post") as post, patch("router.poll_worker_limits") as poll:
             res = app.test_client().post("/router/chat", json={"prompt": "p", "json_schema": bad})
         self.assertEqual(res.status_code, 400)
@@ -1620,7 +1620,7 @@ class TestWorkerEmptyStructuredOutput(unittest.TestCase):
     def test_unresolvable_ref_is_refused_before_any_call(self):
         app = Flask(__name__)
         app.register_blueprint(create_router_blueprint([WorkerTarget("w1.example.com", "u", "p")],
-                                                       default_model="gemini-3.8-flash-low"))
+                                                       default_model="Gemini 4 Hydrogen (Low)"))
         for ref in ("#/$defs/nope", "https://example.com/schema.json", "#/anyOf/x",
                     "urn:llm-router:request#/$defs/n"):
             bad = {"type": "object", "additionalProperties": False, "required": ["x"],

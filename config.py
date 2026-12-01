@@ -287,7 +287,7 @@ def validate_config_data(data: Dict[str, Any]) -> List[Tuple[str, str]]:
         if not default_model or not isinstance(default_model, str) or not default_model.strip():
             results.append((
                 "ERROR",
-                "'default_model' is required when is_router is true (e.g. 'gemini-3.8-flash-high').",
+                "'default_model' is required when is_router is true (e.g. 'Gemini 4 Hydrogen (High)').",
             ))
         else:
             results.append(("OK", f"Router default model: '{default_model.strip()}'"))
