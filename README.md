@@ -188,6 +188,23 @@ Response:
   "is_router": false
 }
 ```
+A router instance adds `workers_in_cooldown` — the workers left out of selection after a refusal (see "Refusal cooldown" below) — and reports `"status": "degraded"` while the list is not empty (the HTTP code stays 200). Only the worker's host name, the times (UTC) and the refusal reason (HTTP code plus up to 200 characters of the worker's error text) are shown:
+```json
+{
+  "status": "degraded",
+  "is_worker": false,
+  "is_router": true,
+  "workers_in_cooldown": [
+    {
+      "host": "llm2.example.com",
+      "since": "2026-12-03T21:16:00Z",
+      "until": "2026-12-03T21:31:00Z",
+      "reason": "HTTP 502: error: Eligibility check failed: Your current account is not eligible for Antigravity."
+    }
+  ]
+}
+```
+With no worker in cooldown the list is empty and `status` is `ok`. A worker-only instance returns just the three base keys. Workers that are offline by the `/limits` poll are not listed here: the router polls them only while serving a request and keeps no status in memory (see `/router/status`).
 
 ---
 
@@ -388,6 +405,7 @@ When a request arrives at `/router/chat`:
    Quotas reach the router with a delay, so ranking by quota alone sends concurrent calls to the same worker. The router process therefore keeps, in memory and under one lock, the number of calls in flight per worker. Among eligible workers it picks by: fewer calls in flight → higher 5-hour quota (1% tiers) → random. The in-flight count is released when the call ends, whatever the outcome (success, error, timeout). Nothing is stored on disk: after a restart the counters start empty.
 5. **Execution**:
    The router forwards the call to the picked worker, once. A connection failure, network timeout, HTTP 5xx server error, HTTP 429 quota error or an unusable `json_schema` answer is a refusal: no other worker is tried.
+   **Refusal cooldown**: a worker that refused with HTTP 5xx, HTTP 429 or a connection failure is left out of selection for 15 minutes (`REFUSAL_COOLDOWN_SECONDS` in `router.py`), with the time and the reason kept in the router's memory. Reason: a worker whose account is blocked (agy `Eligibility check failed`) answers `/limits` normally and keeps the highest 5-hour quota because it spends none, so it would be picked for nearly every call and each would go to the paid fallback. After 15 minutes the worker is eligible again; a new refusal starts a new cooldown, any 2xx answer clears the record. A read timeout and an unusable `json_schema` answer start no cooldown: they depend on the request, not on the worker's health. If every otherwise eligible worker is in cooldown, the request goes to the fallback (HTTP 503 without one) as when no worker is available. A restart of the router clears all cooldowns.
 6. **OpenAI-Compatible Fallback**:
    If no workers have sufficient weekly quota, all workers are offline, or the picked worker refuses, the router transparently executes the prompt via the configured fallback API provider. Without a fallback the answer is HTTP 503 (no worker available) or HTTP 502 with the worker's refusal in `worker_error`. The fallback uses `fallback.reasoning_effort` and `fallback.timeout` from config, whatever the request says.
 7. **Time budget**:
@@ -397,7 +415,7 @@ When a request arrives at `/router/chat`:
 
 ## Testing
 
-Run the comprehensive test suite (83 standard library unittest tests covering YAML configuration parsing, quota tracking, worker ranking, refusal handling, fallback mocking, and Unicode safety):
+Run the comprehensive test suite (116 standard library unittest tests covering YAML configuration parsing, quota tracking, worker ranking, refusal handling, fallback mocking, and Unicode safety):
 
 ```bash
 venv/bin/python test_all.py -v

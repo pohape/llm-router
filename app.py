@@ -25,15 +25,22 @@ def create_app(config: Optional[AppConfig] = None) -> Flask:
     cfg = config or load_config()
 
     app = Flask(__name__)
+    router_bp = None
 
-    # Public endpoint (no Basic Auth)
+    # Public endpoint (no Basic Auth): nothing from the config but worker host names may appear here.
     @app.route("/health", methods=["GET"], strict_slashes=False)
     def health_check():
-        return jsonify({
+        body = {
             "status": "ok",
             "is_worker": cfg.is_worker,
             "is_router": cfg.is_router
-        })
+        }
+        if router_bp is not None:
+            # A worker in cooldown after a refusal takes no calls: the router works, with less capacity.
+            body["workers_in_cooldown"] = router_bp.refusal_cooldown.active()
+            if body["workers_in_cooldown"]:
+                body["status"] = "degraded"
+        return jsonify(body)
 
     # Enforce Basic Auth across all other endpoints
     setup_auth(

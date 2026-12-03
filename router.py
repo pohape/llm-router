@@ -2,11 +2,13 @@
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import json
 import logging
 import random
 import threading
-from typing import Any, Dict, List, Optional, Tuple
+import time
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from flask import Blueprint, Response, jsonify, request
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError, best_match
@@ -243,6 +245,73 @@ class WorkerLoad:
             self.inflight[host] -= 1
 
 
+# How long a worker that refused a call is left out of selection. A worker whose account is blocked
+# (agy "Eligibility check failed": Google wants a captcha solved) answers /limits normally and keeps the
+# highest 5h quota because it spends none, so without this pause it is picked for nearly every call and
+# each one goes to the paid fallback. After the pause it gets a call again; a new refusal starts a new pause.
+REFUSAL_COOLDOWN_SECONDS = 15 * 60
+
+# How much of the worker's error text the cooldown record (and public /health) keeps.
+REFUSAL_REASON_MAX_CHARS = 200
+
+
+def worker_error_text(body: str) -> str:
+    """The most telling part of a worker's error body: agy's stderr, else its `error` field, else the body."""
+    try:
+        data = json.loads(body)
+    except (ValueError, TypeError, RecursionError):
+        return body.strip()
+    if isinstance(data, dict):
+        details = data.get("details")
+        for holder in (details, data):
+            if isinstance(holder, dict):
+                for key in ("stderr", "error"):
+                    value = holder.get(key)
+                    if isinstance(value, str) and value.strip():
+                        return value.strip()
+    return body.strip()
+
+
+def _iso_utc(ts: float) -> str:
+    return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+class RefusalCooldown:
+    """In-memory record of workers that refused a call, per router process.
+
+    Nothing is persisted: after a restart every worker is eligible again.
+    """
+
+    def __init__(self, clock: Callable[[], float] = time.time) -> None:
+        self._lock = threading.Lock()
+        self.clock = clock
+        self._refused: Dict[str, Tuple[float, str]] = {}  # clean_host -> (refused at, reason)
+
+    def record(self, host: str, reason: str) -> None:
+        with self._lock:
+            self._refused[host] = (self.clock(), reason)
+
+    def clear(self, host: str) -> None:
+        with self._lock:
+            self._refused.pop(host, None)
+
+    def active(self) -> List[Dict[str, str]]:
+        """Workers in cooldown now, sorted by host; expired records are dropped."""
+        now = self.clock()
+        with self._lock:
+            for host in [h for h, (since, _) in self._refused.items() if now >= since + REFUSAL_COOLDOWN_SECONDS]:
+                del self._refused[host]
+            return [
+                {
+                    "host": host,
+                    "since": _iso_utc(since),
+                    "until": _iso_utc(since + REFUSAL_COOLDOWN_SECONDS),
+                    "reason": reason,
+                }
+                for host, (since, reason) in sorted(self._refused.items())
+            ]
+
+
 def create_router_blueprint(
     workers: List[WorkerTarget],
     default_model: str,
@@ -255,6 +324,8 @@ def create_router_blueprint(
     bp = Blueprint("router", __name__, url_prefix="/router")
     load = WorkerLoad()
     bp.worker_load = load
+    cooldown = RefusalCooldown()
+    bp.refusal_cooldown = cooldown
 
     def _try_fallback(
         prompt: str,
@@ -360,6 +431,15 @@ def create_router_blueprint(
 
         # 2. Filter and rank workers
         ranked = select_best_workers(statuses, quota_group)
+        cooling = {c["host"]: c for c in cooldown.active()}
+        for ws, _ in ranked:
+            if ws.target.clean_host in cooling:
+                c = cooling[ws.target.clean_host]
+                logger.info(
+                    "Skipping worker %s: refused a call at %s, in cooldown until %s (%s)",
+                    c["host"], c["since"], c["until"], c["reason"]
+                )
+        ranked = [item for item in ranked if item[0].target.clean_host not in cooling]
         if not ranked:
             # No eligible workers — try fallback if configured
             if fallback_config:
@@ -385,6 +465,8 @@ def create_router_blueprint(
             model, quota_group, target.clean_host, five_hour_rem * 100
         )
 
+        # Why the worker goes into cooldown (None = it does not).
+        cooldown_reason: Optional[str] = None
         try:
             resp = requests.post(
                 chat_url,
@@ -400,8 +482,14 @@ def create_router_blueprint(
                     f"Worker {target.clean_host} returned HTTP {resp.status_code}: "
                     f"{resp.text[:150]}"
                 )
+                cooldown_reason = (
+                    f"HTTP {resp.status_code}: {worker_error_text(resp.text)[:REFUSAL_REASON_MAX_CHARS]}"
+                )
             else:
                 refusal = None
+                if 200 <= resp.status_code < 300:
+                    # The worker ran the call: whatever the answer is worth, it is not blocked.
+                    cooldown.clear(target.clean_host)
                 response_data = resp.content
                 if schema_validator is not None and 200 <= resp.status_code < 300:
                     worker_status_word, reason = structured_output_refusal(response_data, schema_validator)
@@ -425,10 +513,20 @@ def create_router_blueprint(
 
         except requests.exceptions.RequestException as e:
             refusal = f"Worker {target.clean_host} network error: {e}"
+            # A read timeout depends on the request (its own `timeout`, a long prompt), not on the worker's
+            # health, so it starts no cooldown; a failure to connect does.
+            if not isinstance(e, requests.exceptions.ReadTimeout):
+                cooldown_reason = f"network error: {str(e)[:REFUSAL_REASON_MAX_CHARS]}"
         finally:
             load.release(target.clean_host)
 
         logger.warning(refusal)
+        if cooldown_reason is not None:
+            cooldown.record(target.clean_host, cooldown_reason)
+            logger.warning(
+                "Worker %s is in cooldown for %d s: %s",
+                target.clean_host, REFUSAL_COOLDOWN_SECONDS, cooldown_reason
+            )
         if fallback_config:
             return _try_fallback(
                 prompt, fallback_config, quota_group, model,

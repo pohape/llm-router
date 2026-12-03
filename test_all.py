@@ -1676,3 +1676,164 @@ class TestWorkerEmptyStructuredOutput(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestRefusalCooldown(unittest.TestCase):
+    """A worker that refused a call is left out of selection for REFUSAL_COOLDOWN_SECONDS."""
+
+    ELIGIBILITY = ('{"error": "agy failed", "details": {"returncode": 1, "stderr": '
+                   '"error: Eligibility check failed: Your current account is not eligible"}}')
+
+    AUTH = {"Authorization": "Basic " + base64.b64encode(b"admin:adminpass").decode("ascii")}
+
+    def setUp(self):
+        self.w1 = WorkerTarget("w1.example.com", "u", "secretpass")
+        self.w2 = WorkerTarget("w2.example.com", "u", "secretpass")
+        # w1 always has the higher quota, so without a cooldown it is picked every time.
+        self.statuses = {
+            "w1.example.com": WorkerStatus(target=self.w1, is_online=True, status_code=200,
+                                           gemini_weekly=1.0, gemini_5h=0.95),
+            "w2.example.com": WorkerStatus(target=self.w2, is_online=True, status_code=200,
+                                           gemini_weekly=1.0, gemini_5h=0.50),
+        }
+        self.now = 1_800_000_000.0
+        self.refusing = {"w1.example.com"}
+        self.posted = []
+        self.fb_result = {"status": "SUCCESS", "response": "From fallback", "source": "openai-fallback"}
+
+    def _app(self, workers=None, fallback=True):
+        from app import create_app
+        cfg = AppConfig(
+            is_worker=False, is_router=True, port=8799, user="admin", password="adminpass",
+            default_model="Gemini 4 Hydrogen (High)",
+            workers=workers or [self.w1, self.w2],
+            fallback=FallbackConfig(api_key="sk-test") if fallback else None,
+        )
+        app = create_app(cfg)
+        app.blueprints["router"].refusal_cooldown.clock = lambda: self.now
+        return app
+
+    def _post(self, url, **kwargs):
+        self.posted.append(url)
+        m = MagicMock()
+        host = url.split("/")[2]
+        if host in self.refusing:
+            m.status_code = 502
+            m.text = self.ELIGIBILITY
+        else:
+            m.status_code = 200
+            m.content = b'{"status": "SUCCESS", "response": "From worker"}'
+            m.headers = {"Content-Type": "application/json"}
+        return m
+
+    def _chat(self, app):
+        with patch("router.poll_worker_limits", side_effect=lambda w, timeout=4.0: self.statuses[w.clean_host]), \
+                patch("requests.post", side_effect=self._post), \
+                patch("router.call_openai_fallback", return_value=self.fb_result):
+            res = app.test_client().post("/router/chat", json={"prompt": "test"}, headers=self.AUTH)
+        return res.headers.get("X-Routed-Worker")
+
+    def test_refused_worker_is_skipped_on_next_selection(self):
+        app = self._app()
+        self.assertEqual(self._chat(app), "openai-fallback")
+        self.assertEqual(self._chat(app), "w2.example.com")
+        self.assertEqual(self._chat(app), "w2.example.com")
+        self.assertEqual(self.posted, ["https://w1.example.com/chat", "https://w2.example.com/chat",
+                                       "https://w2.example.com/chat"])
+
+    def test_worker_returns_after_cooldown_and_refusal_renews_it(self):
+        from router import REFUSAL_COOLDOWN_SECONDS
+        app = self._app()
+        self._chat(app)
+        self.now += REFUSAL_COOLDOWN_SECONDS - 1
+        self.assertEqual(self._chat(app), "w2.example.com")
+        self.now += 1
+        # The cooldown is over: w1 gets one probe call, refuses again and is left out again.
+        self.assertEqual(self._chat(app), "openai-fallback")
+        self.assertEqual(self.posted[-1], "https://w1.example.com/chat")
+        self.assertEqual(self._chat(app), "w2.example.com")
+
+    def test_success_clears_the_record(self):
+        from router import REFUSAL_COOLDOWN_SECONDS
+        app = self._app()
+        self._chat(app)
+        self.now += REFUSAL_COOLDOWN_SECONDS
+        self.refusing.clear()
+        self.assertEqual(self._chat(app), "w1.example.com")
+        self.assertEqual(app.blueprints["router"].refusal_cooldown.active(), [])
+        self.assertEqual(self._chat(app), "w1.example.com")
+
+    def test_read_timeout_does_not_start_a_cooldown(self):
+        app = self._app()
+        with patch("router.poll_worker_limits", side_effect=lambda w, timeout=4.0: self.statuses[w.clean_host]), \
+                patch("requests.post", side_effect=requests.exceptions.ReadTimeout("timed out")), \
+                patch("router.call_openai_fallback", return_value=self.fb_result):
+            res = app.test_client().post("/router/chat", json={"prompt": "test"}, headers=self.AUTH)
+        self.assertEqual(res.headers.get("X-Routed-Worker"), "openai-fallback")
+        self.assertEqual(app.blueprints["router"].refusal_cooldown.active(), [])
+
+    def test_connection_error_starts_a_cooldown(self):
+        app = self._app()
+        with patch("router.poll_worker_limits", side_effect=lambda w, timeout=4.0: self.statuses[w.clean_host]), \
+                patch("requests.post", side_effect=requests.exceptions.ConnectionError("refused")), \
+                patch("router.call_openai_fallback", return_value=self.fb_result):
+            app.test_client().post("/router/chat", json={"prompt": "test"}, headers=self.AUTH)
+        active = app.blueprints["router"].refusal_cooldown.active()
+        self.assertEqual([a["host"] for a in active], ["w1.example.com"])
+        self.assertTrue(active[0]["reason"].startswith("network error: "))
+
+    def test_all_in_cooldown_goes_to_fallback_without_calling_a_worker(self):
+        app = self._app()
+        self.refusing.add("w2.example.com")
+        self._chat(app)
+        self._chat(app)
+        self.assertEqual(len(self.posted), 2)
+        self.assertEqual(self._chat(app), "openai-fallback")
+        self.assertEqual(len(self.posted), 2)
+
+    def test_all_in_cooldown_without_fallback_is_503(self):
+        app = self._app(workers=[self.w1], fallback=False)
+        self._chat(app)
+        with patch("router.poll_worker_limits", side_effect=lambda w, timeout=4.0: self.statuses[w.clean_host]), \
+                patch("requests.post", side_effect=self._post):
+            res = app.test_client().post("/router/chat", json={"prompt": "test"}, headers=self.AUTH)
+        self.assertEqual(res.status_code, 503)
+        self.assertEqual(len(self.posted), 1)
+
+    def test_health_is_degraded_with_reason_and_returns_to_ok(self):
+        from router import REFUSAL_COOLDOWN_SECONDS
+        app = self._app()
+        client = app.test_client()
+        self.assertEqual(client.get("/health").get_json(),
+                         {"status": "ok", "is_worker": False, "is_router": True, "workers_in_cooldown": []})
+        self._chat(app)
+        res = client.get("/health")
+        self.assertEqual(res.status_code, 200)
+        data = res.get_json()
+        self.assertEqual(data["status"], "degraded")
+        self.assertEqual(data["workers_in_cooldown"], [{
+            "host": "w1.example.com",
+            "since": "2027-01-15T08:00:00Z",
+            "until": "2027-01-15T08:15:00Z",
+            "reason": "HTTP 502: error: Eligibility check failed: Your current account is not eligible",
+        }])
+        self.assertNotIn("secretpass", res.get_data(as_text=True))
+        self.now += REFUSAL_COOLDOWN_SECONDS
+        data = client.get("/health").get_json()
+        self.assertEqual(data["status"], "ok")
+        self.assertEqual(data["workers_in_cooldown"], [])
+
+    def test_health_reason_is_cut_to_200_characters(self):
+        app = self._app()
+        self.ELIGIBILITY = "x" * 1000
+        self._chat(app)
+        reason = app.test_client().get("/health").get_json()["workers_in_cooldown"][0]["reason"]
+        self.assertEqual(reason, "HTTP 502: " + "x" * 200)
+
+    def test_worker_instance_health_has_no_router_fields(self):
+        from app import create_app
+        cfg = AppConfig(is_worker=True, is_router=False, port=8799, user="admin", password="adminpass")
+        with patch("app.resolve_agy_binary", return_value="/usr/bin/agy"), patch("app.LimitsTracker"):
+            app = create_app(cfg)
+        self.assertEqual(app.test_client().get("/health").get_json(),
+                         {"status": "ok", "is_worker": True, "is_router": False})
