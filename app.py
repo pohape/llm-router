@@ -38,7 +38,13 @@ def create_app(config: Optional[AppConfig] = None) -> Flask:
         if router_bp is not None:
             # A worker in cooldown after a refusal takes no calls: the router works, with less capacity.
             body["workers_in_cooldown"] = router_bp.refusal_cooldown.active()
-            if body["workers_in_cooldown"]:
+            # Workers the background poll could not reach three times in a row, and the poll's own health.
+            polled = router_bp.worker_poller.snapshot()
+            stale = polled.pop("poller_stale")
+            body.update(polled)
+            if stale:
+                body["poller_stale"] = True
+            if body["workers_in_cooldown"] or body["workers_offline"] or stale:
                 body["status"] = "degraded"
         return jsonify(body)
 
@@ -102,6 +108,8 @@ def main():
         sys.exit(1)
 
     app = create_app(config)
+    if config.is_router:
+        app.blueprints["router"].worker_poller.start()
 
     logger.info("Starting llm-router on 127.0.0.1:%d", config.port)
     logger.info("Modes: is_worker=%s, is_router=%s", config.is_worker, config.is_router)

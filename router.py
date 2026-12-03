@@ -312,6 +312,101 @@ class RefusalCooldown:
             ]
 
 
+# The router polls every worker's /limits in the background this often, so /health knows about a worker
+# that is down even when no request arrives.
+WORKER_POLL_INTERVAL_SECONDS = 60
+
+# A worker is reported offline after this many failed polls in a row: one lost poll (a restart of the
+# worker, a network blip) is not an outage. The first successful poll clears it.
+WORKER_OFFLINE_AFTER_FAILED_POLLS = 3
+
+# /health reports "degraded" when no poll cycle has completed for this long: a dead poller knows nothing.
+POLLER_STALE_SECONDS = 5 * 60
+
+# How much of a failed poll's error text the poller (and public /health) keeps.
+POLL_REASON_MAX_CHARS = 200
+
+
+class WorkerPoller:
+    """Background poll of every worker, kept in memory for /health. It does not take part in selection:
+    the request path polls the workers itself, because it needs quotas fresher than a minute."""
+
+    def __init__(
+        self,
+        fetch: Callable[[], List[WorkerStatus]],
+        total: int,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        self._lock = threading.Lock()
+        self._fetch = fetch
+        self.total = total
+        self.clock = clock
+        self.started_at = clock()
+        self.last_poll: Optional[float] = None  # end of the last completed cycle
+        self._failing: Dict[str, Tuple[int, float, str]] = {}  # clean_host -> (failed polls in a row, first at, reason)
+        self.stop_event = threading.Event()
+        self.thread: Optional[threading.Thread] = None
+
+    def run_cycle(self) -> None:
+        """Poll every worker once and update the record. An exception leaves the record as it was."""
+        statuses = self._fetch()
+        now = self.clock()
+        went_offline: List[Tuple[str, str]] = []
+        came_back: List[str] = []
+        with self._lock:
+            for ws in statuses:
+                host = ws.target.clean_host
+                if ws.is_online:
+                    previous = self._failing.pop(host, None)
+                    if previous is not None and previous[0] >= WORKER_OFFLINE_AFTER_FAILED_POLLS:
+                        came_back.append(host)
+                    continue
+                count, first_at, _ = self._failing.get(host, (0, now, ""))
+                reason = (ws.error or f"HTTP {ws.status_code}")[:POLL_REASON_MAX_CHARS]
+                self._failing[host] = (count + 1, first_at, reason)
+                if count + 1 == WORKER_OFFLINE_AFTER_FAILED_POLLS:
+                    went_offline.append((host, reason))
+            self.last_poll = now
+        for host, reason in went_offline:
+            logger.warning(
+                "Worker %s is offline: %d failed polls in a row (threshold %d): %s",
+                host, WORKER_OFFLINE_AFTER_FAILED_POLLS, WORKER_OFFLINE_AFTER_FAILED_POLLS, reason
+            )
+        for host in came_back:
+            logger.info("Worker %s is back online", host)
+
+    def run_forever(self) -> None:
+        while True:
+            try:
+                self.run_cycle()
+            except Exception:
+                logger.exception("Worker poll cycle failed")
+            if self.stop_event.wait(WORKER_POLL_INTERVAL_SECONDS):
+                return
+
+    def start(self) -> None:
+        self.thread = threading.Thread(target=self.run_forever, name="worker-poller", daemon=True)
+        self.thread.start()
+
+    def snapshot(self) -> Dict[str, Any]:
+        """The /health view: offline workers (sorted by host), the last completed cycle, staleness."""
+        now = self.clock()
+        with self._lock:
+            offline = [
+                {"host": host, "since": _iso_utc(first_at), "reason": reason}
+                for host, (count, first_at, reason) in sorted(self._failing.items())
+                if count >= WORKER_OFFLINE_AFTER_FAILED_POLLS
+            ]
+            last_poll = self.last_poll
+        reference = last_poll if last_poll is not None else self.started_at
+        return {
+            "workers_offline": offline,
+            "workers_total": self.total,
+            "last_poll": _iso_utc(last_poll) if last_poll is not None else None,
+            "poller_stale": now - reference > POLLER_STALE_SECONDS,
+        }
+
+
 def create_router_blueprint(
     workers: List[WorkerTarget],
     default_model: str,
@@ -371,6 +466,9 @@ def create_router_blueprint(
             for fut in as_completed(futures):
                 statuses.append(fut.result())
         return statuses
+
+    # Not started here: the entrypoint starts it, so tests and tools that build the app make no network calls.
+    bp.worker_poller = WorkerPoller(fetch=_fetch_all_worker_statuses, total=len(workers))
 
     @bp.route("/status", methods=["GET"])
     def router_status():

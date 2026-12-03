@@ -1804,8 +1804,9 @@ class TestRefusalCooldown(unittest.TestCase):
         from router import REFUSAL_COOLDOWN_SECONDS
         app = self._app()
         client = app.test_client()
-        self.assertEqual(client.get("/health").get_json(),
-                         {"status": "ok", "is_worker": False, "is_router": True, "workers_in_cooldown": []})
+        data = client.get("/health").get_json()
+        self.assertEqual(data["status"], "ok")
+        self.assertEqual(data["workers_in_cooldown"], [])
         self._chat(app)
         res = client.get("/health")
         self.assertEqual(res.status_code, 200)
@@ -1837,3 +1838,187 @@ class TestRefusalCooldown(unittest.TestCase):
             app = create_app(cfg)
         self.assertEqual(app.test_client().get("/health").get_json(),
                          {"status": "ok", "is_worker": True, "is_router": False})
+
+
+class TestWorkerPoller(unittest.TestCase):
+    """The router's background poll of its workers: three failed polls in a row flag a worker offline."""
+
+    def setUp(self):
+        from app import create_app
+        self.w1 = WorkerTarget("w1.example.com", "u", "secretpass")
+        self.w2 = WorkerTarget("w2.example.com", "u", "secretpass")
+        self.now = 1_800_000_000.0
+        self.down = {}  # clean_host -> error text of its failing poll
+        cfg = AppConfig(
+            is_worker=False, is_router=True, port=8799, user="admin", password="adminpass",
+            default_model="Gemini 4 Hydrogen (High)", workers=[self.w1, self.w2],
+        )
+        self.app = create_app(cfg)
+        self.poller = self.app.blueprints["router"].worker_poller
+        self.poller.clock = lambda: self.now
+        self.poller.started_at = self.now
+
+    def _poll(self, worker, timeout=4.0):
+        if worker.clean_host in self.down:
+            return WorkerStatus(target=worker, is_online=False, error=self.down[worker.clean_host])
+        return WorkerStatus(target=worker, is_online=True, status_code=200, gemini_weekly=1.0, gemini_5h=0.9)
+
+    def _cycle(self, advance=60):
+        self.now += advance
+        with patch("router.poll_worker_limits", side_effect=self._poll):
+            self.poller.run_cycle()
+
+    def _health(self):
+        return self.app.test_client().get("/health").get_json()
+
+    def test_poller_is_not_started_by_create_app(self):
+        self.assertIsNone(self.poller.thread)
+
+    def test_health_after_a_clean_cycle(self):
+        self._cycle()
+        self.assertEqual(self._health(), {
+            "status": "ok", "is_worker": False, "is_router": True,
+            "workers_in_cooldown": [], "workers_offline": [], "workers_total": 2,
+            "last_poll": "2027-01-15T08:01:00Z",
+        })
+
+    def test_one_or_two_failed_polls_do_not_flag(self):
+        self.down["w1.example.com"] = "HTTP 503: down"
+        self._cycle()
+        self._cycle()
+        data = self._health()
+        self.assertEqual(data["workers_offline"], [])
+        self.assertEqual(data["status"], "ok")
+
+    def test_three_failed_polls_flag_with_reason_and_first_failure_time(self):
+        from router import WORKER_OFFLINE_AFTER_FAILED_POLLS
+        self.assertEqual(WORKER_OFFLINE_AFTER_FAILED_POLLS, 3)
+        self.down["w1.example.com"] = "HTTPSConnectionPool: Max retries exceeded " + "x" * 500
+        for _ in range(3):
+            self._cycle()
+        res = self.app.test_client().get("/health")
+        data = res.get_json()
+        self.assertEqual(data["status"], "degraded")
+        self.assertEqual(data["workers_offline"], [{
+            "host": "w1.example.com",
+            "since": "2027-01-15T08:01:00Z",
+            "reason": ("HTTPSConnectionPool: Max retries exceeded " + "x" * 500)[:200],
+        }])
+        self.assertEqual(data["last_poll"], "2027-01-15T08:03:00Z")
+        self.assertNotIn("secretpass", res.get_data(as_text=True))
+
+    def test_failed_polls_must_be_consecutive(self):
+        self.down["w1.example.com"] = "HTTP 503: down"
+        self._cycle()
+        self._cycle()
+        self.down.clear()
+        self._cycle()
+        self.down["w1.example.com"] = "HTTP 503: down"
+        self._cycle()
+        self._cycle()
+        self.assertEqual(self._health()["workers_offline"], [])
+
+    def test_first_success_clears_the_flag(self):
+        self.down["w1.example.com"] = "HTTP 503: down"
+        for _ in range(4):
+            self._cycle()
+        self.assertEqual(self._health()["status"], "degraded")
+        self.down.clear()
+        self._cycle()
+        data = self._health()
+        self.assertEqual(data["workers_offline"], [])
+        self.assertEqual(data["status"], "ok")
+
+    def test_state_changes_are_logged_once_each(self):
+        self.down["w1.example.com"] = "HTTP 503: down"
+        with self.assertLogs("llm-router.router", level="INFO") as logs:
+            for _ in range(5):
+                self._cycle()
+            self.down.clear()
+            self._cycle()
+            self._cycle()
+        self.assertEqual(len(logs.output), 2)
+        self.assertIn("w1.example.com is offline", logs.output[0])
+        self.assertIn("HTTP 503: down", logs.output[0])
+        self.assertIn("w1.example.com is back online", logs.output[1])
+
+    def test_exception_in_a_cycle_does_not_kill_the_loop(self):
+        # The loop waits three times: two more cycles follow the first, then the stop.
+        self.poller.stop_event = MagicMock()
+        self.poller.stop_event.wait.side_effect = [False, False, True]
+        polls = []
+
+        def poll(worker, timeout=4.0):
+            polls.append(worker.clean_host)
+            if len(polls) <= 2:
+                raise RuntimeError("boom")
+            return self._poll(worker)
+
+        with patch("router.poll_worker_limits", side_effect=poll), \
+                self.assertLogs("llm-router.router", level="ERROR") as logs:
+            self.poller.run_forever()
+        self.assertEqual(len(polls), 6)
+        self.assertEqual(len(logs.output), 1)
+        self.assertEqual(self._health()["last_poll"], "2027-01-15T08:00:00Z")
+
+    def test_failed_cycle_does_not_move_last_poll(self):
+        self._cycle()
+        self.now += 60
+        with patch("router.poll_worker_limits", side_effect=RuntimeError("boom")):
+            with self.assertRaises(RuntimeError):
+                self.poller.run_cycle()
+        self.assertEqual(self._health()["last_poll"], "2027-01-15T08:01:00Z")
+
+    def test_stale_poller_is_degraded(self):
+        from router import POLLER_STALE_SECONDS
+        self._cycle()
+        self.now += POLLER_STALE_SECONDS
+        data = self._health()
+        self.assertEqual(data["status"], "ok")
+        self.assertNotIn("poller_stale", data)
+        self.now += 1
+        data = self._health()
+        self.assertEqual(data["status"], "degraded")
+        self.assertIs(data["poller_stale"], True)
+
+    def test_poller_that_never_completed_a_cycle_is_stale_after_the_limit(self):
+        from router import POLLER_STALE_SECONDS
+        data = self._health()
+        self.assertIsNone(data["last_poll"])
+        self.assertEqual(data["status"], "ok")
+        self.now += POLLER_STALE_SECONDS + 1
+        data = self._health()
+        self.assertEqual(data["status"], "degraded")
+        self.assertIs(data["poller_stale"], True)
+
+    def test_offline_flag_does_not_change_selection(self):
+        self.down["w1.example.com"] = "HTTP 503: down"
+        for _ in range(3):
+            self._cycle()
+        self.down.clear()
+        posted = []
+
+        def post(url, **kwargs):
+            posted.append(url)
+            m = MagicMock()
+            m.status_code = 200
+            m.content = b'{"status": "SUCCESS"}'
+            m.headers = {"Content-Type": "application/json"}
+            return m
+
+        auth = {"Authorization": "Basic " + base64.b64encode(b"admin:adminpass").decode("ascii")}
+        with patch("router.poll_worker_limits", side_effect=self._poll), patch("requests.post", side_effect=post):
+            for _ in range(8):
+                self.app.test_client().post("/router/chat", json={"prompt": "test"}, headers=auth)
+        self.assertIn("https://w1.example.com/chat", posted)
+
+    def test_main_starts_the_poller_only_on_a_router(self):
+        import app as app_module
+        for is_router, expected in ((True, 1), (False, 0)):
+            cfg = AppConfig(is_worker=not is_router, is_router=is_router, port=8799, user="a", password="b",
+                            default_model="Gemini 4 Hydrogen (High)", workers=[self.w1] if is_router else [])
+            with patch("app.load_config", return_value=cfg), patch("app.resolve_agy_binary", return_value="/usr/bin/agy"), \
+                    patch("app.LimitsTracker"), patch("app.signal.signal"), patch("flask.Flask.run"), \
+                    patch("router.WorkerPoller.start") as start:
+                app_module.main()
+            self.assertEqual(start.call_count, expected)
