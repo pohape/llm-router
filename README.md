@@ -193,12 +193,14 @@ A router instance is the single source of truth about its workers and adds:
 | key | meaning |
 |---|---|
 | `workers_in_cooldown` | workers left out of selection after a refusal (see "Refusal cooldown" below): `host`, `since`, `until`, `reason` (HTTP code plus up to 200 characters of the worker's error text) |
+| `workers_exhausted` | workers whose account quota is used up (the refusal says `Individual quota reached` or `RESOURCE_EXHAUSTED`), left out of selection until the reset the refusal names (see "Quota exhaustion" below): `host`, `since`, `until`, `reason` as in `workers_in_cooldown`. Not a reason for `degraded`: nothing can be done but wait |
 | `workers_offline` | workers whose `/limits` poll failed 3 times in a row (see "Background worker poll" below): `host`, `since` (the first failed poll of the streak), `reason` (HTTP code or network error, up to 200 characters) |
 | `workers_total` | number of configured workers, the node's own worker (`local`) in hybrid mode included |
 | `last_poll` | end of the last completed background poll cycle, `null` before the first one |
+| `fallback_only` | `true` when no worker can take a call: every configured worker is exhausted, in cooldown or offline, so every call goes to the fallback (HTTP 503 without one) |
 | `poller_stale` | present (and `true`) only when no poll cycle has completed for more than 5 minutes |
 
-`status` is `degraded` when either list is not empty or `poller_stale` is set; the HTTP code stays 200. Times are UTC. Nothing from the config but worker host names is shown.
+`status` is `degraded` when `workers_in_cooldown` or `workers_offline` is not empty, `poller_stale` is set or `fallback_only` is `true`; `workers_exhausted` alone keeps it `ok`. The HTTP code stays 200. Times are UTC. Nothing from the config but worker host names is shown.
 ```json
 {
   "status": "degraded",
@@ -212,6 +214,14 @@ A router instance is the single source of truth about its workers and adds:
       "reason": "HTTP 502: error: Eligibility check failed: Your current account is not eligible for Antigravity."
     }
   ],
+  "workers_exhausted": [
+    {
+      "host": "llm4.example.com",
+      "since": "2026-12-03T20:00:00Z",
+      "until": "2026-12-08T00:25:19Z",
+      "reason": "HTTP 502: error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 100h25m19s."
+    }
+  ],
   "workers_offline": [
     {
       "host": "llm3.example.com",
@@ -220,7 +230,8 @@ A router instance is the single source of truth about its workers and adds:
     }
   ],
   "workers_total": 4,
-  "last_poll": "2026-12-03T21:20:00Z"
+  "last_poll": "2026-12-03T21:20:00Z",
+  "fallback_only": false
 }
 ```
 A worker-only instance returns just the three base keys.
@@ -425,6 +436,7 @@ When a request arrives at `/router/chat`:
 5. **Execution**:
    The router forwards the call to the picked worker, once. A connection failure, network timeout, HTTP 5xx server error, HTTP 429 quota error or an unusable `json_schema` answer is a refusal: no other worker is tried.
    **Refusal cooldown**: a worker that refused with HTTP 5xx, HTTP 429 or a connection failure is left out of selection for 15 minutes (`REFUSAL_COOLDOWN_SECONDS` in `router.py`), with the time and the reason kept in the router's memory. Reason: a worker whose account is blocked (agy `Eligibility check failed`) answers `/limits` normally and keeps the highest 5-hour quota because it spends none, so it would be picked for nearly every call and each would go to the paid fallback. After 15 minutes the worker is eligible again; a new refusal starts a new cooldown, any 2xx answer clears the record. A read timeout and an unusable `json_schema` answer start no cooldown: they depend on the request, not on the worker's health. If every otherwise eligible worker is in cooldown, the request goes to the fallback (HTTP 503 without one) as when no worker is available. A restart of the router clears all cooldowns.
+   **Quota exhaustion**: a refusal (HTTP 5xx or 429) whose text contains `Individual quota reached` or `RESOURCE_EXHAUSTED` leaves the worker out of selection until the reset time the text names (`Resets in 100h25m19s`; any of the `d`/`h`/`m`/`s` parts may be missing, capped at 7 days), not for 15 minutes; a text with no parsable reset time gives 1 hour (`QUOTA_EXHAUSTED_DEFAULT_SECONDS`), and the log says so. Reason: an account whose quota is used up for days would otherwise take a probe call (and a paid fallback) every 15 minutes and flip `/health` between `ok` and `degraded` each time. Such a worker is listed in `workers_exhausted` and does not make `/health` degraded; only `fallback_only` (no worker left at all) does. The worker's `/limits` keeps reporting 5-hour quota while the account refuses, so neither selection nor the background poll can tell it recovered: the record ends at the reset time, on a 2xx answer, or with a restart of the router (after which the first call to that worker refuses once and the record is made again).
    **Background worker poll**: a router process also polls every worker's `/limits` every 60 seconds in a daemon thread (`WORKER_POLL_INTERVAL_SECONDS`, the same call and 4-second timeout as step 2; in hybrid mode the node's own worker is polled over loopback like the rest). The result feeds only `/health`: a worker is listed in `workers_offline` after 3 failed polls in a row (`WORKER_OFFLINE_AFTER_FAILED_POLLS`) and leaves the list on the first successful poll; only these two changes are logged. Selection does not read it — each request still polls the workers itself, because it needs quotas fresher than a minute. An exception in a cycle is logged and the thread goes on; if no cycle completes for 5 minutes (`POLLER_STALE_SECONDS`), `/health` reports `degraded` with `poller_stale`.
 6. **OpenAI-Compatible Fallback**:
    If no workers have sufficient weekly quota, all workers are offline, or the picked worker refuses, the router transparently executes the prompt via the configured fallback API provider. Without a fallback the answer is HTTP 503 (no worker available) or HTTP 502 with the worker's refusal in `worker_error`. The fallback uses `fallback.reasoning_effort` and `fallback.timeout` from config, whatever the request says.
@@ -435,7 +447,7 @@ When a request arrives at `/router/chat`:
 
 ## Testing
 
-Run the comprehensive test suite (129 standard library unittest tests covering YAML configuration parsing, quota tracking, worker ranking, refusal handling, fallback mocking, and Unicode safety):
+Run the comprehensive test suite (137 standard library unittest tests covering YAML configuration parsing, quota tracking, worker ranking, refusal handling, fallback mocking, and Unicode safety):
 
 ```bash
 venv/bin/python test_all.py -v

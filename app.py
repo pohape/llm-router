@@ -44,7 +44,17 @@ def create_app(config: Optional[AppConfig] = None) -> Flask:
             body.update(polled)
             if stale:
                 body["poller_stale"] = True
-            if body["workers_in_cooldown"] or body["workers_offline"] or stale:
+            # A worker whose account quota is used up waits for its reset: nothing to act on, not degraded.
+            body["workers_exhausted"] = router_bp.refusal_cooldown.exhausted()
+            # No worker can take a call: every one is exhausted, in cooldown or offline, so all calls go to the fallback.
+            unavailable = {
+                w["host"]
+                for w in body["workers_in_cooldown"] + body["workers_exhausted"] + body["workers_offline"]
+            }
+            body["fallback_only"] = bool(router_bp.worker_hosts) and all(
+                host in unavailable for host in router_bp.worker_hosts
+            )
+            if body["workers_in_cooldown"] or body["workers_offline"] or stale or body["fallback_only"]:
                 body["status"] = "degraded"
         return jsonify(body)
 

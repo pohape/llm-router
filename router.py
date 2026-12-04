@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 import json
 import logging
 import random
+import re
 import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -276,8 +277,45 @@ def _iso_utc(ts: float) -> str:
     return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+# A refusal whose text says the account's quota is used up (agy: "Individual quota reached ... Resets in
+# 100h25m19s", RESOURCE_EXHAUSTED) is not a fault anyone can fix: the worker is left out of selection until the
+# reset the text names, not for REFUSAL_COOLDOWN_SECONDS, so it does not take one probe call (and one paid
+# fallback) every 15 minutes for days. The worker's /limits keeps showing 5h quota meanwhile, so neither
+# selection nor the background poll can tell it recovered; only the reset time or a 2xx answer clears it.
+QUOTA_EXHAUSTED_MARKERS = ("Individual quota reached", "RESOURCE_EXHAUSTED")
+_QUOTA_RESET_RE = re.compile(r"Resets in\s*((?:\d+\s*[dhms]\s*)+)", re.IGNORECASE)
+_QUOTA_RESET_PART_RE = re.compile(r"(\d+)\s*([dhms])", re.IGNORECASE)
+_QUOTA_RESET_UNIT_SECONDS = {"d": 86400, "h": 3600, "m": 60, "s": 1}
+
+# Out-of-selection time when the text says the quota is exhausted but names no reset time.
+QUOTA_EXHAUSTED_DEFAULT_SECONDS = 60 * 60
+
+# Upper bound on a parsed reset time: the longest agy quota window is a week.
+QUOTA_EXHAUSTED_MAX_SECONDS = 7 * 24 * 60 * 60
+
+
+def quota_exhaustion(text: str) -> Optional[Tuple[int, bool]]:
+    """(seconds until the quota resets, whether the text named that time) — None if the text is no quota exhaustion.
+
+    An unparsed reset time gives QUOTA_EXHAUSTED_DEFAULT_SECONDS; a parsed one is capped at
+    QUOTA_EXHAUSTED_MAX_SECONDS."""
+    if not any(marker in text for marker in QUOTA_EXHAUSTED_MARKERS):
+        return None
+    match = _QUOTA_RESET_RE.search(text)
+    if match is None:
+        return QUOTA_EXHAUSTED_DEFAULT_SECONDS, False
+    seconds = sum(
+        int(value) * _QUOTA_RESET_UNIT_SECONDS[unit.lower()]
+        for value, unit in _QUOTA_RESET_PART_RE.findall(match.group(1))
+    )
+    if seconds <= 0:
+        return QUOTA_EXHAUSTED_DEFAULT_SECONDS, False
+    return min(seconds, QUOTA_EXHAUSTED_MAX_SECONDS), True
+
+
 class RefusalCooldown:
-    """In-memory record of workers that refused a call, per router process.
+    """In-memory record of workers out of selection after a refusal, per router process: an ordinary
+    refusal for REFUSAL_COOLDOWN_SECONDS, an exhausted account quota until its reset.
 
     Nothing is persisted: after a restart every worker is eligible again.
     """
@@ -285,31 +323,49 @@ class RefusalCooldown:
     def __init__(self, clock: Callable[[], float] = time.time) -> None:
         self._lock = threading.Lock()
         self.clock = clock
-        self._refused: Dict[str, Tuple[float, str]] = {}  # clean_host -> (refused at, reason)
+        # clean_host -> (refused at, out of selection until, reason, quota exhausted)
+        self._refused: Dict[str, Tuple[float, float, str, bool]] = {}
 
     def record(self, host: str, reason: str) -> None:
+        """An ordinary refusal: out of selection for REFUSAL_COOLDOWN_SECONDS."""
         with self._lock:
-            self._refused[host] = (self.clock(), reason)
+            now = self.clock()
+            self._refused[host] = (now, now + REFUSAL_COOLDOWN_SECONDS, reason, False)
+
+    def record_exhausted(self, host: str, reason: str, seconds: float) -> float:
+        """An exhausted account quota: out of selection for `seconds`. Returns the moment it ends."""
+        with self._lock:
+            now = self.clock()
+            self._refused[host] = (now, now + seconds, reason, True)
+            return now + seconds
 
     def clear(self, host: str) -> None:
         with self._lock:
             self._refused.pop(host, None)
 
-    def active(self) -> List[Dict[str, str]]:
-        """Workers in cooldown now, sorted by host; expired records are dropped."""
+    def _current(self, exhausted: bool) -> List[Dict[str, str]]:
         now = self.clock()
         with self._lock:
-            for host in [h for h, (since, _) in self._refused.items() if now >= since + REFUSAL_COOLDOWN_SECONDS]:
+            for host in [h for h, (_, until, _, _) in self._refused.items() if now >= until]:
                 del self._refused[host]
             return [
                 {
                     "host": host,
                     "since": _iso_utc(since),
-                    "until": _iso_utc(since + REFUSAL_COOLDOWN_SECONDS),
+                    "until": _iso_utc(until),
                     "reason": reason,
                 }
-                for host, (since, reason) in sorted(self._refused.items())
+                for host, (since, until, reason, is_exhausted) in sorted(self._refused.items())
+                if is_exhausted == exhausted
             ]
+
+    def active(self) -> List[Dict[str, str]]:
+        """Workers in the ordinary refusal cooldown now, sorted by host; expired records are dropped."""
+        return self._current(exhausted=False)
+
+    def exhausted(self) -> List[Dict[str, str]]:
+        """Workers out of selection until their account quota resets, sorted by host; expired records are dropped."""
+        return self._current(exhausted=True)
 
 
 # The router polls every worker's /limits in the background this often, so /health knows about a worker
@@ -421,6 +477,8 @@ def create_router_blueprint(
     bp.worker_load = load
     cooldown = RefusalCooldown()
     bp.refusal_cooldown = cooldown
+    # /health tells from these whether any worker can take a call at all.
+    bp.worker_hosts = [w.clean_host for w in workers]
 
     def _try_fallback(
         prompt: str,
@@ -530,6 +588,7 @@ def create_router_blueprint(
         # 2. Filter and rank workers
         ranked = select_best_workers(statuses, quota_group)
         cooling = {c["host"]: c for c in cooldown.active()}
+        exhausted = {c["host"]: c for c in cooldown.exhausted()}
         for ws, _ in ranked:
             if ws.target.clean_host in cooling:
                 c = cooling[ws.target.clean_host]
@@ -537,6 +596,13 @@ def create_router_blueprint(
                     "Skipping worker %s: refused a call at %s, in cooldown until %s (%s)",
                     c["host"], c["since"], c["until"], c["reason"]
                 )
+            elif ws.target.clean_host in exhausted:
+                c = exhausted[ws.target.clean_host]
+                logger.info(
+                    "Skipping worker %s: account quota exhausted at %s, out until the reset at %s",
+                    c["host"], c["since"], c["until"]
+                )
+        cooling.update(exhausted)
         ranked = [item for item in ranked if item[0].target.clean_host not in cooling]
         if not ranked:
             # No eligible workers — try fallback if configured
@@ -565,6 +631,8 @@ def create_router_blueprint(
 
         # Why the worker goes into cooldown (None = it does not).
         cooldown_reason: Optional[str] = None
+        # (seconds until the account quota resets, whether the refusal named it) when the refusal says so.
+        exhaustion: Optional[Tuple[int, bool]] = None
         try:
             resp = requests.post(
                 chat_url,
@@ -583,6 +651,7 @@ def create_router_blueprint(
                 cooldown_reason = (
                     f"HTTP {resp.status_code}: {worker_error_text(resp.text)[:REFUSAL_REASON_MAX_CHARS]}"
                 )
+                exhaustion = quota_exhaustion(resp.text)
             else:
                 refusal = None
                 if 200 <= resp.status_code < 300:
@@ -619,7 +688,21 @@ def create_router_blueprint(
             load.release(target.clean_host)
 
         logger.warning(refusal)
-        if cooldown_reason is not None:
+        if cooldown_reason is not None and exhaustion is not None:
+            seconds, named = exhaustion
+            until = cooldown.record_exhausted(target.clean_host, cooldown_reason, seconds)
+            if named:
+                logger.warning(
+                    "Worker %s account quota is exhausted: out of selection for %d s, until %s: %s",
+                    target.clean_host, seconds, _iso_utc(until), cooldown_reason
+                )
+            else:
+                logger.warning(
+                    "Worker %s account quota is exhausted, the refusal names no reset time: out of selection "
+                    "for the default %d s, until %s: %s",
+                    target.clean_host, seconds, _iso_utc(until), cooldown_reason
+                )
+        elif cooldown_reason is not None:
             cooldown.record(target.clean_host, cooldown_reason)
             logger.warning(
                 "Worker %s is in cooldown for %d s: %s",

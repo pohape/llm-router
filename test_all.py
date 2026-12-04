@@ -1674,12 +1674,8 @@ class TestWorkerEmptyStructuredOutput(unittest.TestCase):
         self.assertEqual(reason, "body is not JSON")
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
-class TestRefusalCooldown(unittest.TestCase):
-    """A worker that refused a call is left out of selection for REFUSAL_COOLDOWN_SECONDS."""
+class _RefusalHarness:
+    """Two workers behind a router; the hosts in `self.refusing` answer HTTP 502 with `refusal_body` (else ELIGIBILITY)."""
 
     ELIGIBILITY = ('{"error": "agy failed", "details": {"returncode": 1, "stderr": '
                    '"error: Eligibility check failed: Your current account is not eligible"}}')
@@ -1719,7 +1715,7 @@ class TestRefusalCooldown(unittest.TestCase):
         host = url.split("/")[2]
         if host in self.refusing:
             m.status_code = 502
-            m.text = self.ELIGIBILITY
+            m.text = getattr(self, "refusal_body", {}).get(host, self.ELIGIBILITY)
         else:
             m.status_code = 200
             m.content = b'{"status": "SUCCESS", "response": "From worker"}'
@@ -1732,6 +1728,10 @@ class TestRefusalCooldown(unittest.TestCase):
                 patch("router.call_openai_fallback", return_value=self.fb_result):
             res = app.test_client().post("/router/chat", json={"prompt": "test"}, headers=self.AUTH)
         return res.headers.get("X-Routed-Worker")
+
+
+class TestRefusalCooldown(_RefusalHarness, unittest.TestCase):
+    """A worker that refused a call is left out of selection for REFUSAL_COOLDOWN_SECONDS."""
 
     def test_refused_worker_is_skipped_on_next_selection(self):
         app = self._app()
@@ -1840,6 +1840,138 @@ class TestRefusalCooldown(unittest.TestCase):
                          {"status": "ok", "is_worker": True, "is_router": False})
 
 
+class TestQuotaExhaustedRefusal(_RefusalHarness, unittest.TestCase):
+    """A refusal saying the account quota is exhausted keeps the worker out until the reset, without degrading /health."""
+
+    # The body agy's worker returns on falkenstein, 04.12.2026 (stderr shortened after the AGY_ERROR line).
+    QUOTA = json.dumps({"details": {"returncode": 3, "stderr": (
+        "error: Individual quota reached. Please upgrade your subscription to increase your limits. "
+        "Resets in 100h25m19s.\nAGY_ERROR: {\"short_error\":\"RESOURCE_EXHAUSTED (code 429): Individual quota "
+        "reached.\",\"status\":\"RESOURCE_EXHAUSTED\"}")}, "error": "agy failed"})
+    RESET = 100 * 3600 + 25 * 60 + 19
+
+    def setUp(self):
+        super().setUp()
+        self.refusal_body = {"w1.example.com": self.QUOTA, "w2.example.com": self.QUOTA}
+
+    def test_exhausted_refusal_is_out_until_reset_and_not_degraded(self):
+        from router import REFUSAL_COOLDOWN_SECONDS
+        app = self._app()
+        client = app.test_client()
+        self.assertEqual(self._chat(app), "openai-fallback")
+        res = client.get("/health")
+        data = res.get_json()
+        self.assertEqual(data["status"], "ok")
+        self.assertEqual(data["workers_in_cooldown"], [])
+        self.assertIs(data["fallback_only"], False)
+        self.assertEqual(data["workers_exhausted"], [{
+            "host": "w1.example.com",
+            "since": "2027-01-15T08:00:00Z",
+            "until": "2027-01-19T12:25:19Z",
+            "reason": ("HTTP 502: error: Individual quota reached. Please upgrade your subscription to increase "
+                       "your limits. Resets in 100h25m19s.\nAGY_ERROR: {\"short_error\":\"RESOURCE_EXHAUSTED "
+                       "(code 429): Individual quota reached.\",\"status\":\"RESOURCE_EXHAUSTED\"}")[:210],
+        }])
+        self.assertNotIn("secretpass", res.get_data(as_text=True))
+        # Past the ordinary 15-minute cooldown and up to one second before the reset, w1 takes no call.
+        self.now += REFUSAL_COOLDOWN_SECONDS
+        self.assertEqual(self._chat(app), "w2.example.com")
+        self.now += self.RESET - REFUSAL_COOLDOWN_SECONDS - 1
+        self.assertEqual(self._chat(app), "w2.example.com")
+        self.assertEqual(self.posted.count("https://w1.example.com/chat"), 1)
+        self.assertEqual(client.get("/health").get_json()["status"], "ok")
+
+    def test_worker_returns_after_the_reset(self):
+        app = self._app()
+        self._chat(app)
+        self.now += self.RESET
+        self.refusing.clear()
+        self.assertEqual(self._chat(app), "w1.example.com")
+        data = app.test_client().get("/health").get_json()
+        self.assertEqual(data["workers_exhausted"], [])
+        self.assertEqual(data["status"], "ok")
+
+    def test_ordinary_refusal_still_cools_down_15_minutes_and_degrades(self):
+        app = self._app()
+        self.refusal_body = {}
+        self._chat(app)
+        data = app.test_client().get("/health").get_json()
+        self.assertEqual(data["status"], "degraded")
+        self.assertEqual(data["workers_exhausted"], [])
+        self.assertEqual([(c["host"], c["since"], c["until"]) for c in data["workers_in_cooldown"]],
+                         [("w1.example.com", "2027-01-15T08:00:00Z", "2027-01-15T08:15:00Z")])
+        self.assertIs(data["fallback_only"], False)
+
+    def test_all_exhausted_is_fallback_only_and_degraded_until_one_resets(self):
+        app = self._app()
+        client = app.test_client()
+        self.refusing.add("w2.example.com")
+        self.refusal_body["w2.example.com"] = self.QUOTA.replace("100h25m19s", "2h")
+        self._chat(app)
+        self.assertEqual(client.get("/health").get_json()["status"], "ok")
+        self._chat(app)
+        data = client.get("/health").get_json()
+        self.assertEqual(data["status"], "degraded")
+        self.assertIs(data["fallback_only"], True)
+        self.assertEqual([c["host"] for c in data["workers_exhausted"]], ["w1.example.com", "w2.example.com"])
+        self.assertEqual(data["workers_in_cooldown"], [])
+        self.assertEqual(self._chat(app), "openai-fallback")
+        self.assertEqual(len(self.posted), 2)
+        self.now += 2 * 3600
+        data = client.get("/health").get_json()
+        self.assertEqual(data["status"], "ok")
+        self.assertIs(data["fallback_only"], False)
+        self.assertEqual([c["host"] for c in data["workers_exhausted"]], ["w1.example.com"])
+
+    def test_unnamed_reset_uses_the_default_and_is_logged(self):
+        from router import QUOTA_EXHAUSTED_DEFAULT_SECONDS
+        self.assertEqual(QUOTA_EXHAUSTED_DEFAULT_SECONDS, 3600)
+        self.refusal_body["w1.example.com"] = "error: RESOURCE_EXHAUSTED (code 429)"
+        app = self._app()
+        with self.assertLogs("llm-router.router", level="WARNING") as logs:
+            self._chat(app)
+        self.assertTrue(any("names no reset time" in line and "3600 s" in line for line in logs.output))
+        exhausted = app.test_client().get("/health").get_json()["workers_exhausted"]
+        self.assertEqual(exhausted[0]["until"], "2027-01-15T09:00:00Z")
+
+    def test_background_poll_neither_flags_nor_clears_an_exhausted_worker(self):
+        # The exhausted account's /limits still answers with 5h quota left: the poll changes nothing.
+        app = self._app()
+        self._chat(app)
+        poller = app.blueprints["router"].worker_poller
+        poller.clock = lambda: self.now
+        for _ in range(4):
+            self.now += 60
+            with patch("router.poll_worker_limits", side_effect=lambda w, timeout=4.0: self.statuses[w.clean_host]):
+                poller.run_cycle()
+        data = app.test_client().get("/health").get_json()
+        self.assertEqual(data["workers_offline"], [])
+        self.assertEqual([c["host"] for c in data["workers_exhausted"]], ["w1.example.com"])
+        self.assertEqual(data["status"], "ok")
+
+
+class TestQuotaExhaustionParsing(unittest.TestCase):
+    def test_reset_time_parts(self):
+        from router import quota_exhaustion
+        cases = {
+            "Individual quota reached. Resets in 100h25m19s.": (361519, True),
+            "Individual quota reached. Resets in 45m.": (2700, True),
+            "Individual quota reached. Resets in 2h": (7200, True),
+            "RESOURCE_EXHAUSTED: Resets in 1d2h3m4s": (93784, True),
+            "RESOURCE_EXHAUSTED: Resets in 30s": (30, True),
+            "RESOURCE_EXHAUSTED (code 429)": (3600, False),
+            "Individual quota reached. Resets in soon": (3600, False),
+            "Individual quota reached. Resets in 900h": (7 * 24 * 3600, True),
+        }
+        for text, expected in cases.items():
+            self.assertEqual(quota_exhaustion(text), expected, text)
+
+    def test_other_refusals_are_not_exhaustion(self):
+        from router import quota_exhaustion
+        self.assertIsNone(quota_exhaustion("error: Eligibility check failed: Resets in 2h"))
+        self.assertIsNone(quota_exhaustion("HTTP 429 Too Many Requests"))
+
+
 class TestWorkerPoller(unittest.TestCase):
     """The router's background poll of its workers: three failed polls in a row flag a worker offline."""
 
@@ -1879,7 +2011,7 @@ class TestWorkerPoller(unittest.TestCase):
         self.assertEqual(self._health(), {
             "status": "ok", "is_worker": False, "is_router": True,
             "workers_in_cooldown": [], "workers_offline": [], "workers_total": 2,
-            "last_poll": "2027-01-15T08:01:00Z",
+            "last_poll": "2027-01-15T08:01:00Z", "workers_exhausted": [], "fallback_only": False,
         })
 
     def test_one_or_two_failed_polls_do_not_flag(self):
@@ -2022,3 +2154,7 @@ class TestWorkerPoller(unittest.TestCase):
                     patch("router.WorkerPoller.start") as start:
                 app_module.main()
             self.assertEqual(start.call_count, expected)
+
+
+if __name__ == "__main__":
+    unittest.main()
