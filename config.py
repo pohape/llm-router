@@ -7,6 +7,7 @@ import sys
 from typing import Any, Dict, List, Optional, Tuple
 import yaml
 
+from codex_executor import VALID_CODEX_EFFORTS, CodexConfig, resolve_codex_binary
 from fallback import (
     DEFAULT_BASE_URL,
     DEFAULT_MODEL,
@@ -21,6 +22,12 @@ DEFAULT_CONFIG_PATH = os.path.join(BASE_DIR, CONFIG_FILENAME)
 
 
 LOCAL_WORKER_NAME = "local"
+LOCAL_CODEX_WORKER_NAME = "local-codex"
+BACKEND_AGY = "agy"
+BACKEND_CODEX = "codex"
+VALID_BACKENDS = (BACKEND_AGY, BACKEND_CODEX)
+# Upper bound of codex.timeout: the router's own attempt budget is the request's `timeout` anyway.
+CODEX_MAX_TIMEOUT = 3600
 LOOPBACK_HOSTS = ("127.0.0.1", "localhost")
 
 
@@ -29,8 +36,12 @@ class WorkerTarget:
     host: str
     user: str
     password: str
-    # Full base URL; None means https://<clean_host>. Only the hybrid node's own worker sets it.
+    # Full base URL; None means https://<clean_host>. Only the hybrid node's own workers set it.
     url: Optional[str] = None
+    # Which CLI the worker runs: agy (endpoints /limits, /chat) or codex (/codex/limits, /codex/chat).
+    backend: str = BACKEND_AGY
+    # Calls in flight the interleave mode sends to this worker at most (None = no cap).
+    max_inflight: Optional[int] = None
 
     @property
     def clean_host(self) -> str:
@@ -47,6 +58,26 @@ class WorkerTarget:
         """`url` if set, otherwise the standard https URL."""
         return self.url or f"https://{self.clean_host}"
 
+    @property
+    def name(self) -> str:
+        """The worker's key in selection, cooldowns, /health and X-Routed-Worker: the host for an agy worker
+        (unchanged), `codex@<host>` for a remote Codex worker, `local-codex` for the hybrid node's own Codex."""
+        if self.backend == BACKEND_AGY or self.clean_host == LOCAL_CODEX_WORKER_NAME:
+            return self.clean_host
+        return f"codex@{self.clean_host}"
+
+    @property
+    def endpoint_prefix(self) -> str:
+        return "/codex" if self.backend == BACKEND_CODEX else ""
+
+    @property
+    def limits_url(self) -> str:
+        return f"{self.base_url}{self.endpoint_prefix}/limits"
+
+    @property
+    def chat_url(self) -> str:
+        return f"{self.base_url}{self.endpoint_prefix}/chat"
+
 
 def is_self_host(clean_host: str, port: int) -> bool:
     """Whether a configured worker host is this node itself (loopback, no port or our own port)."""
@@ -59,6 +90,19 @@ def local_worker_target(port: int, user: str, password: str) -> WorkerTarget:
     return WorkerTarget(host=LOCAL_WORKER_NAME, user=user, password=password, url=f"http://127.0.0.1:{port}")
 
 
+def local_codex_worker_target(port: int, user: str, password: str, max_inflight: Optional[int]) -> WorkerTarget:
+    """This node's own Codex backend: the same loopback app, endpoints under /codex."""
+    return WorkerTarget(host=LOCAL_CODEX_WORKER_NAME, user=user, password=password, url=f"http://127.0.0.1:{port}",
+                        backend=BACKEND_CODEX, max_inflight=max_inflight)
+
+
+@dataclass
+class InterleaveConfig:
+    """Interleave mode: calls alternate between the agy group and the codex group; every `codex_every`-th call
+    is a codex turn (2 = every second call), the rest are agy turns, round-robin inside each group."""
+    codex_every: int
+
+
 @dataclass
 class AppConfig:
     is_worker: bool
@@ -69,6 +113,10 @@ class AppConfig:
     default_model: Optional[str] = None
     workers: List[WorkerTarget] = field(default_factory=list)
     fallback: Optional[FallbackConfig] = None
+    # This node's own Codex backend (worker side); None = not configured.
+    codex: Optional[CodexConfig] = None
+    # Interleave selection (router side); None = off, the ordinary selection.
+    interleave: Optional[InterleaveConfig] = None
 
 
 def parse_bool(value: Any) -> Optional[bool]:
@@ -192,6 +240,94 @@ def _validate_fallback_config(data: Dict[str, Any]) -> List[Tuple[str, str]]:
     else:
         results.append(("OK", "Fallback service_tier: not sent (provider default)"))
 
+    return results
+
+
+def _is_positive_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 1
+
+
+def codex_section_enabled(data: Dict[str, Any]) -> bool:
+    codex = data.get("codex")
+    return isinstance(codex, dict) and parse_bool(codex.get("enabled")) is True
+
+
+def _validate_codex_config(data: Dict[str, Any], worker_val: Optional[bool]) -> List[Tuple[str, str]]:
+    """The optional worker-side 'codex' section: every key required, nothing defaulted."""
+    results: List[Tuple[str, str]] = []
+    codex = data.get("codex")
+    if codex is None:
+        return results
+    if not isinstance(codex, dict):
+        return [("ERROR", "'codex' must be a dictionary object.")]
+    enabled = parse_bool(codex.get("enabled"))
+    if enabled is None:
+        return [("ERROR", f"'codex.enabled' must be true/false, but got: {repr(codex.get('enabled'))}")]
+    if not enabled:
+        return [("OK", "Codex backend is explicitly disabled (enabled: false).")]
+    if not worker_val:
+        results.append(("ERROR", "'codex' is enabled but 'is_worker' is false: the Codex backend runs on a worker."))
+    binary = resolve_codex_binary()
+    if not binary:
+        results.append(("ERROR", "'codex' is enabled, but the codex CLI was not found in PATH or ~/.local/bin/codex"))
+    else:
+        results.append(("OK", f"Found 'codex' CLI binary at: {binary}"))
+    model = codex.get("model")
+    if not isinstance(model, str) or not model.strip():
+        results.append(("ERROR", "'codex.model' is required: a non-empty string (e.g. 'gpt-6-luna')."))
+    else:
+        results.append(("OK", f"Codex model: '{model.strip()}'"))
+    effort = codex.get("reasoning_effort")
+    if not isinstance(effort, str) or effort.strip().lower() not in VALID_CODEX_EFFORTS:
+        results.append(("ERROR", f"'codex.reasoning_effort' is required, one of {list(VALID_CODEX_EFFORTS)} "
+                                 f"(got: {repr(effort)})"))
+    else:
+        results.append(("OK", f"Codex reasoning_effort: '{effort.strip().lower()}'"))
+    timeout = codex.get("timeout")
+    if not _is_positive_int(timeout) or timeout > CODEX_MAX_TIMEOUT:
+        results.append(("ERROR", f"'codex.timeout' is required: an integer between 1 and {CODEX_MAX_TIMEOUT} "
+                                 f"(got: {repr(timeout)})"))
+    else:
+        results.append(("OK", f"Codex timeout: {timeout}s"))
+    max_inflight = codex.get("max_inflight")
+    if max_inflight is not None and not _is_positive_int(max_inflight):
+        results.append(("ERROR", f"'codex.max_inflight' must be an integer >= 1 (got: {repr(max_inflight)})"))
+    elif max_inflight is not None:
+        results.append(("OK", f"Codex max_inflight (interleave mode): {max_inflight}"))
+    return results
+
+
+def _validate_interleave_config(data: Dict[str, Any], router_val: Optional[bool]) -> List[Tuple[str, str]]:
+    """The optional router-side 'interleave' section."""
+    interleave = data.get("interleave")
+    if interleave is None:
+        return [("OK", "Interleave mode: off (no 'interleave' section).")] if router_val else []
+    if not isinstance(interleave, dict):
+        return [("ERROR", "'interleave' must be a dictionary object.")]
+    enabled = parse_bool(interleave.get("enabled"))
+    if enabled is None:
+        return [("ERROR", f"'interleave.enabled' must be true/false, but got: {repr(interleave.get('enabled'))}")]
+    if not enabled:
+        return [("OK", "Interleave mode: explicitly off (enabled: false).")]
+    results: List[Tuple[str, str]] = []
+    if not router_val:
+        results.append(("ERROR", "'interleave' is enabled but 'is_router' is false: interleave is a router mode."))
+    every = interleave.get("codex_every", 2)
+    if not _is_positive_int(every):
+        results.append(("ERROR", f"'interleave.codex_every' must be an integer >= 1 (got: {repr(every)})"))
+        return results
+    workers = data.get("workers") if isinstance(data.get("workers"), list) else []
+    backends = {str(w.get("backend", BACKEND_AGY)) for w in workers if isinstance(w, dict)}
+    if parse_bool(data.get("is_worker")):
+        backends.add(BACKEND_AGY)
+        if codex_section_enabled(data):
+            backends.add(BACKEND_CODEX)
+    for backend in VALID_BACKENDS:
+        if backend not in backends:
+            results.append(("WARN", f"Interleave is enabled but no '{backend}' worker is configured: every call "
+                                    "goes to the other group, round-robin."))
+    results.append(("OK", f"Interleave mode: on, every {every}. call is a codex turn "
+                          f"(codex share {100 / every:.0f}%)."))
     return results
 
 
@@ -329,12 +465,13 @@ def validate_config_data(data: Dict[str, Any]) -> List[Tuple[str, str]]:
                     ))
                 else:
                     clean_h = WorkerTarget(w_host, "", "").clean_host
-                    if clean_h in seen_hosts:
+                    host_key = (clean_h, w.get("backend", BACKEND_AGY))
+                    if host_key in seen_hosts:
                         results.append((
                             "WARN",
                             f"Worker #{idx + 1} duplicate host: '{clean_h}'.",
                         ))
-                    seen_hosts.add(clean_h)
+                    seen_hosts.add(host_key)
 
                     if worker_val and is_self_host(clean_h, port):
                         results.append((
@@ -360,8 +497,30 @@ def validate_config_data(data: Dict[str, Any]) -> List[Tuple[str, str]]:
                         "ERROR",
                         f"Worker #{idx + 1} has invalid or missing 'password'.",
                     ))
+                w_backend = w.get("backend", BACKEND_AGY)
+                if w_backend not in VALID_BACKENDS:
+                    results.append((
+                        "ERROR",
+                        f"Worker #{idx + 1} 'backend' must be one of {list(VALID_BACKENDS)} (got: {repr(w_backend)}).",
+                    ))
+                w_cap = w.get("max_inflight")
+                if w_cap is not None and not _is_positive_int(w_cap):
+                    results.append((
+                        "ERROR",
+                        f"Worker #{idx + 1} 'max_inflight' must be an integer >= 1 (got: {repr(w_cap)}).",
+                    ))
 
-    # 6. Check fallback configuration
+    # 6. Codex backend (worker side) and interleave mode (router side)
+    results.extend(_validate_codex_config(data, worker_val))
+    if router_val and worker_val and codex_section_enabled(data):
+        results.append((
+            "OK",
+            f"Hybrid: the local Codex backend joins routing as '{LOCAL_CODEX_WORKER_NAME}'"
+            f" (http://127.0.0.1:{port}/codex).",
+        ))
+    results.extend(_validate_interleave_config(data, router_val))
+
+    # 7. Check fallback configuration
     results.extend(_validate_fallback_config(data))
 
     return results
@@ -460,16 +619,22 @@ def load_config(path: Optional[str] = None) -> AppConfig:
     password = str(data.get("password"))
     hybrid = is_worker and is_router
 
+    codex_cfg = _parse_codex_config(data) if is_worker else None
+
     workers_list: List[WorkerTarget] = []
     if hybrid:
         workers_list.append(local_worker_target(port, user, password))
+        if codex_cfg is not None:
+            workers_list.append(local_codex_worker_target(port, user, password, codex_cfg.max_inflight))
     if data.get("workers") and isinstance(data["workers"], list):
         for w in data["workers"]:
             if isinstance(w, dict) and w.get("host"):
                 target = WorkerTarget(
                     host=str(w.get("host")),
                     user=str(w.get("user", "")),
-                    password=str(w.get("password", ""))
+                    password=str(w.get("password", "")),
+                    backend=str(w.get("backend", BACKEND_AGY)),
+                    max_inflight=w.get("max_inflight"),
                 )
                 if hybrid and is_self_host(target.clean_host, port):
                     continue  # already present as the local worker
@@ -487,4 +652,28 @@ def load_config(path: Optional[str] = None) -> AppConfig:
         default_model=default_model,
         workers=workers_list,
         fallback=_parse_fallback_config(data),
+        codex=codex_cfg,
+        interleave=_parse_interleave_config(data) if is_router else None,
     )
+
+
+def _parse_codex_config(data: Dict[str, Any]) -> Optional[CodexConfig]:
+    """The validated 'codex' section, None when absent or disabled."""
+    if not codex_section_enabled(data):
+        return None
+    codex = data["codex"]
+    return CodexConfig(
+        binary=resolve_codex_binary(),
+        model=codex["model"].strip(),
+        reasoning_effort=codex["reasoning_effort"].strip().lower(),
+        timeout=codex["timeout"],
+        max_inflight=codex.get("max_inflight"),
+    )
+
+
+def _parse_interleave_config(data: Dict[str, Any]) -> Optional[InterleaveConfig]:
+    """The validated 'interleave' section, None when absent or disabled."""
+    interleave = data.get("interleave")
+    if not isinstance(interleave, dict) or parse_bool(interleave.get("enabled")) is not True:
+        return None
+    return InterleaveConfig(codex_every=interleave.get("codex_every", 2))

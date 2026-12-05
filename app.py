@@ -9,9 +9,10 @@ from flask import Flask, jsonify
 
 from auth import setup_auth
 from config import AppConfig, load_config, resolve_agy_binary
+from codex_limits import CodexLimitsTracker
 from limiter import LimitsTracker
 from router import create_router_blueprint
-from worker import create_worker_blueprint
+from worker import create_codex_blueprint, create_worker_blueprint
 
 logging.basicConfig(
     level=logging.INFO,
@@ -89,6 +90,15 @@ def create_app(config: Optional[AppConfig] = None) -> Flask:
 
         atexit.register(shutdown_tracker)
 
+        # The node's own Codex backend, next to agy: /codex/limits and /codex/chat.
+        if cfg.codex is not None:
+            codex_tracker = CodexLimitsTracker(codex_binary=cfg.codex.binary, interval_seconds=60)
+            codex_tracker.start()
+            app.register_blueprint(create_codex_blueprint(codex_tracker, cfg.codex))
+            atexit.register(codex_tracker.stop)
+            logger.info("Codex endpoints mounted (/codex/limits, /codex/chat): model=%s effort=%s",
+                        cfg.codex.model, cfg.codex.reasoning_effort)
+
     # Register Router mode
     if cfg.is_router:
         if not cfg.default_model:
@@ -99,6 +109,7 @@ def create_app(config: Optional[AppConfig] = None) -> Flask:
             workers=cfg.workers,
             default_model=cfg.default_model,
             fallback_config=cfg.fallback,
+            interleave=cfg.interleave,
         )
         app.register_blueprint(router_bp)
         logger.info(

@@ -18,7 +18,7 @@ from referencing.exceptions import Unresolvable
 from referencing.jsonschema import DRAFT202012
 import requests
 
-from config import WorkerTarget
+from config import BACKEND_AGY, BACKEND_CODEX, InterleaveConfig, WorkerTarget
 from fallback import FallbackConfig, FallbackError, call_openai_fallback, schema_is_strict_compatible
 
 logger = logging.getLogger("llm-router.router")
@@ -35,10 +35,36 @@ class WorkerStatus:
     claude_weekly: float = 0.0
     claude_5h: float = 0.0
     raw_limits: Optional[Dict[str, Any]] = None
+    # A Codex worker's own quota (its /codex/limits group `codex`); agy workers leave them at 0.
+    codex_weekly: float = 0.0
+    codex_5h: float = 0.0
+
+    def quota(self, quota_group: str) -> Tuple[float, float]:
+        """(weekly remaining, 5h remaining) that decide this worker's eligibility for a call of `quota_group`.
+        A Codex worker answers every call with its configured model, so its own codex quota decides."""
+        if self.target.backend == BACKEND_CODEX:
+            return self.codex_weekly, self.codex_5h
+        if quota_group == "gemini":
+            return self.gemini_weekly, self.gemini_5h
+        return self.claude_weekly, self.claude_5h
 
     def to_dict(self) -> Dict[str, Any]:
+        if self.target.backend == BACKEND_CODEX:
+            return {
+                "host": self.target.name,
+                "backend": BACKEND_CODEX,
+                "online": self.is_online,
+                "status_code": self.status_code,
+                "error": self.error,
+                "quotas": {
+                    "codex": {
+                        "weekly_remaining": self.codex_weekly,
+                        "five_hour_remaining": self.codex_5h,
+                    },
+                },
+            }
         return {
-            "host": self.target.clean_host,
+            "host": self.target.name,
             "online": self.is_online,
             "status_code": self.status_code,
             "error": self.error,
@@ -57,7 +83,7 @@ class WorkerStatus:
 
 def poll_worker_limits(worker: WorkerTarget, timeout: float = 4.0) -> WorkerStatus:
     """Query /limits endpoint of a worker target."""
-    url = f"{worker.base_url}/limits"
+    url = worker.limits_url
     try:
         resp = requests.get(
             url,
@@ -75,6 +101,16 @@ def poll_worker_limits(worker: WorkerTarget, timeout: float = 4.0) -> WorkerStat
 
         data = resp.json()
         groups = data.get("groups", {})
+        if worker.backend == BACKEND_CODEX:
+            codex_info = groups.get("codex", {})
+            return WorkerStatus(
+                target=worker,
+                is_online=True,
+                status_code=200,
+                codex_weekly=float(codex_info.get("weekly_remaining", 0.0)),
+                codex_5h=float(codex_info.get("five_hour_remaining", 0.0)),
+                raw_limits=data
+            )
         gemini_info = groups.get("gemini", {})
         claude_info = groups.get("claude_gpt", {})
 
@@ -128,18 +164,13 @@ def select_best_workers(
         if not ws.is_online:
             continue
 
-        if quota_group == "gemini":
-            weekly = ws.gemini_weekly
-            five_hour = ws.gemini_5h
-        else:
-            weekly = ws.claude_weekly
-            five_hour = ws.claude_5h
+        weekly, five_hour = ws.quota(quota_group)
 
         # Must have non-zero weekly quota remaining
         if weekly <= 0.001:
             logger.info(
                 "Skipping worker %s: weekly quota exhausted (%.2f%%)",
-                ws.target.clean_host, weekly * 100
+                ws.target.name, weekly * 100
             )
             continue
 
@@ -148,7 +179,7 @@ def select_best_workers(
         if five_hour <= 0.001:
             logger.info(
                 "Skipping worker %s: 5h quota exhausted (%.2f%%)",
-                ws.target.clean_host, five_hour * 100
+                ws.target.name, five_hour * 100
             )
             continue
 
@@ -233,11 +264,11 @@ class WorkerLoad:
             best = min(
                 ranked,
                 key=lambda item: (
-                    self.inflight.get(item[0].target.clean_host, 0),
+                    self.inflight.get(item[0].target.name, 0),
                     -round(item[1], 2),
                 ),
             )
-            host = best[0].target.clean_host
+            host = best[0].target.name
             self.inflight[host] = self.inflight.get(host, 0) + 1
             return best
 
@@ -245,6 +276,67 @@ class WorkerLoad:
         with self._lock:
             self.inflight[host] -= 1
 
+    def acquire_interleaved(
+        self,
+        ranked: List[Tuple[WorkerStatus, float]],
+        rotation: "InterleaveRotation",
+        exclude: Tuple[str, ...] = (),
+    ) -> Optional[Tuple[WorkerStatus, float]]:
+        """Interleave mode: the next candidate of `rotation` among `ranked` (minus `exclude`), counted as in
+        flight; None when no candidate can take the call. Turn and pointers advance under the same lock as the
+        in-flight count, so concurrent calls never take the same turn."""
+        by_name = {item[0].target.name: item for item in ranked if item[0].target.name not in exclude}
+        with self._lock:
+            def free(name: str) -> bool:
+                item = by_name.get(name)
+                if item is None:
+                    return False
+                cap = item[0].target.max_inflight
+                return cap is None or self.inflight.get(name, 0) < cap
+
+            name = rotation.next_worker(free)
+            if name is None:
+                return None
+            self.inflight[name] = self.inflight.get(name, 0) + 1
+            return by_name[name]
+
+
+class InterleaveRotation:
+    """Turn order of the interleave mode, in memory only (a restart starts again from the first worker).
+
+    Workers are grouped by backend in config order. Call k (counted from 0) is a codex turn when
+    k % codex_every == codex_every - 1, otherwise an agy turn: with codex_every 2 and five agy workers the
+    order is G1, C, G2, C, G3, C, G4, C, G5, C, G1, ... A turn takes the group's first worker, starting at the
+    group's pointer, that can take a call (eligible: online, quota left, not in cooldown or exhausted; and below
+    its max_inflight); the pointer then moves just past it. A worker that cannot take a call is skipped without
+    losing its place in the cycle: when it is back, the pointer reaches it on its next pass, so it gets no burst
+    of catch-up calls. A group with no free worker gives its turn to the other group. Not thread-safe by itself:
+    WorkerLoad calls it under its lock."""
+
+    def __init__(self, workers: List[WorkerTarget], config: InterleaveConfig) -> None:
+        self.codex_every = config.codex_every
+        self.groups: Dict[str, List[str]] = {
+            backend: [w.name for w in workers if w.backend == backend] for backend in (BACKEND_AGY, BACKEND_CODEX)
+        }
+        self.pointers: Dict[str, int] = {BACKEND_AGY: 0, BACKEND_CODEX: 0}
+        self.calls = 0
+
+    def next_worker(self, free: Callable[[str], bool]) -> Optional[str]:
+        turn = BACKEND_CODEX if self.calls % self.codex_every == self.codex_every - 1 else BACKEND_AGY
+        self.calls += 1
+        other = BACKEND_AGY if turn == BACKEND_CODEX else BACKEND_CODEX
+        for backend in (turn, other):
+            names = self.groups[backend]
+            for step in range(len(names)):
+                index = (self.pointers[backend] + step) % len(names)
+                if free(names[index]):
+                    self.pointers[backend] = (index + 1) % len(names)
+                    return names[index]
+        return None
+
+
+# Interleave mode: worker attempts per call, the turn's worker plus one retry on the next one in the order.
+INTERLEAVE_ATTEMPTS = 2
 
 # How long a worker that refused a call is left out of selection. A worker whose account is blocked
 # (agy "Eligibility check failed": Google wants a captcha solved) answers /limits normally and keeps the
@@ -323,7 +415,7 @@ class RefusalCooldown:
     def __init__(self, clock: Callable[[], float] = time.time) -> None:
         self._lock = threading.Lock()
         self.clock = clock
-        # clean_host -> (refused at, out of selection until, reason, quota exhausted)
+        # worker name -> (refused at, out of selection until, reason, quota exhausted)
         self._refused: Dict[str, Tuple[float, float, str, bool]] = {}
 
     def record(self, host: str, reason: str) -> None:
@@ -399,7 +491,7 @@ class WorkerPoller:
         self.clock = clock
         self.started_at = clock()
         self.last_poll: Optional[float] = None  # end of the last completed cycle
-        self._failing: Dict[str, Tuple[int, float, str]] = {}  # clean_host -> (failed polls in a row, first at, reason)
+        self._failing: Dict[str, Tuple[int, float, str]] = {}  # worker name -> (failed polls in a row, first at, reason)
         self.stop_event = threading.Event()
         self.thread: Optional[threading.Thread] = None
 
@@ -411,7 +503,7 @@ class WorkerPoller:
         came_back: List[str] = []
         with self._lock:
             for ws in statuses:
-                host = ws.target.clean_host
+                host = ws.target.name
                 if ws.is_online:
                     previous = self._failing.pop(host, None)
                     if previous is not None and previous[0] >= WORKER_OFFLINE_AFTER_FAILED_POLLS:
@@ -467,6 +559,7 @@ def create_router_blueprint(
     workers: List[WorkerTarget],
     default_model: str,
     fallback_config: Optional[FallbackConfig] = None,
+    interleave: Optional[InterleaveConfig] = None,
 ) -> Blueprint:
     if not default_model or not isinstance(default_model, str) or not default_model.strip():
         raise ValueError("default_model is required and must be a non-empty string")
@@ -477,8 +570,11 @@ def create_router_blueprint(
     bp.worker_load = load
     cooldown = RefusalCooldown()
     bp.refusal_cooldown = cooldown
+    # None = interleave mode off: the ordinary selection (fewest in flight, then highest 5h quota).
+    rotation = InterleaveRotation(workers, interleave) if interleave is not None else None
+    bp.interleave_rotation = rotation
     # /health tells from these whether any worker can take a call at all.
-    bp.worker_hosts = [w.clean_host for w in workers]
+    bp.worker_hosts = [w.name for w in workers]
 
     def _try_fallback(
         prompt: str,
@@ -590,20 +686,20 @@ def create_router_blueprint(
         cooling = {c["host"]: c for c in cooldown.active()}
         exhausted = {c["host"]: c for c in cooldown.exhausted()}
         for ws, _ in ranked:
-            if ws.target.clean_host in cooling:
-                c = cooling[ws.target.clean_host]
+            if ws.target.name in cooling:
+                c = cooling[ws.target.name]
                 logger.info(
                     "Skipping worker %s: refused a call at %s, in cooldown until %s (%s)",
                     c["host"], c["since"], c["until"], c["reason"]
                 )
-            elif ws.target.clean_host in exhausted:
-                c = exhausted[ws.target.clean_host]
+            elif ws.target.name in exhausted:
+                c = exhausted[ws.target.name]
                 logger.info(
                     "Skipping worker %s: account quota exhausted at %s, out until the reset at %s",
                     c["host"], c["since"], c["until"]
                 )
         cooling.update(exhausted)
-        ranked = [item for item in ranked if item[0].target.clean_host not in cooling]
+        ranked = [item for item in ranked if item[0].target.name not in cooling]
         if not ranked:
             # No eligible workers — try fallback if configured
             if fallback_config:
@@ -619,14 +715,72 @@ def create_router_blueprint(
                 "workers_summary": [s.to_dict() for s in statuses]
             }), 503
 
-        # 3. Exactly one attempt: the picked worker. A refusal goes straight to the fallback (or 502), never
-        #    to another worker: an attempt may last the whole timeout, and a chain of them cost clients minutes.
-        worker_status, five_hour_rem = load.acquire(ranked)
+        # 3. Mode off: exactly one attempt, the picked worker. A refusal goes straight to the fallback (or 502),
+        #    never to another worker: an attempt may last the whole timeout, and a chain of them cost clients minutes.
+        #    Interleave mode: the turn's worker; after its refusal ONE retry on the next worker of the interleave
+        #    order (the refused one excluded), then the fallback.
+        if rotation is None:
+            worker_status, five_hour_rem = load.acquire(ranked)
+            flask_resp, refusal = _attempt(worker_status, five_hour_rem, body, model, quota_group,
+                                           timeout_val, schema_validator)
+            if flask_resp is not None:
+                return flask_resp
+        else:
+            refused: Tuple[str, ...] = ()
+            refusal = None
+            for _ in range(INTERLEAVE_ATTEMPTS):
+                picked = load.acquire_interleaved(ranked, rotation, exclude=refused)
+                if picked is None:
+                    break
+                worker_status, five_hour_rem = picked
+                flask_resp, refusal = _attempt(worker_status, five_hour_rem, body, model, quota_group,
+                                               timeout_val, schema_validator)
+                if flask_resp is not None:
+                    return flask_resp
+                refused += (worker_status.target.name,)
+            if refusal is None:
+                # Every eligible worker is at its max_inflight: as when no worker is available.
+                if fallback_config:
+                    return _try_fallback(
+                        prompt, fallback_config, quota_group, model,
+                        statuses, json_schema=json_schema
+                    )
+                return jsonify({
+                    "error": "No available workers with sufficient quota",
+                    "quota_group": quota_group,
+                    "model": model,
+                    "workers_summary": [s.to_dict() for s in statuses]
+                }), 503
+
+        if fallback_config:
+            return _try_fallback(
+                prompt, fallback_config, quota_group, model,
+                statuses, json_schema=json_schema, worker_error=refusal
+            )
+
+        return jsonify({
+            "error": "The worker failed to process the request",
+            "worker_error": refusal,
+        }), 502
+
+    def _attempt(
+        worker_status: WorkerStatus,
+        five_hour_rem: float,
+        body: Dict[str, Any],
+        model: str,
+        quota_group: str,
+        timeout_val: int,
+        schema_validator: Optional[Draft202012Validator],
+    ) -> Tuple[Optional[Response], Optional[str]]:
+        """One call to a worker already counted in flight: (the response to return, None) or (None, the refusal).
+        A refusal puts the worker into cooldown or out until its quota reset, as the refusal says."""
         target = worker_status.target
-        chat_url = f"{target.base_url}/chat"
+        routed_group = BACKEND_CODEX if target.backend == BACKEND_CODEX else quota_group
+        chat_url = target.chat_url
         logger.info(
             "Routing request (model=%s, group=%s) to %s (5h quota: %.1f%%)",
-            model, quota_group, target.clean_host, five_hour_rem * 100
+            model if target.backend != BACKEND_CODEX else "the node's codex.model", routed_group, target.name,
+            five_hour_rem * 100
         )
 
         # Why the worker goes into cooldown (None = it does not).
@@ -645,7 +799,7 @@ def create_router_blueprint(
             # A server error (500, 502, 503, 504) or quota exhaustion (429) is a refusal of the worker.
             if resp.status_code >= 500 or resp.status_code == 429:
                 refusal = (
-                    f"Worker {target.clean_host} returned HTTP {resp.status_code}: "
+                    f"Worker {target.name} returned HTTP {resp.status_code}: "
                     f"{resp.text[:150]}"
                 )
                 cooldown_reason = (
@@ -656,13 +810,13 @@ def create_router_blueprint(
                 refusal = None
                 if 200 <= resp.status_code < 300:
                     # The worker ran the call: whatever the answer is worth, it is not blocked.
-                    cooldown.clear(target.clean_host)
+                    cooldown.clear(target.name)
                 response_data = resp.content
                 if schema_validator is not None and 200 <= resp.status_code < 300:
                     worker_status_word, reason = structured_output_refusal(response_data, schema_validator)
                     if reason is not None:
                         refusal = (
-                            f"Worker {target.clean_host} answered HTTP {resp.status_code} "
+                            f"Worker {target.name} answered HTTP {resp.status_code} "
                             f"(status {worker_status_word!r}) without a usable answer: {reason}"
                         )
 
@@ -673,50 +827,41 @@ def create_router_blueprint(
                         status=resp.status_code,
                         mimetype=resp.headers.get("Content-Type", "application/json")
                     )
-                    flask_resp.headers["X-Routed-Worker"] = target.clean_host
-                    flask_resp.headers["X-Routed-Model-Group"] = quota_group
+                    flask_resp.headers["X-Routed-Worker"] = target.name
+                    flask_resp.headers["X-Routed-Model-Group"] = routed_group
                     flask_resp.headers["X-Routed-5h-Remaining"] = f"{five_hour_rem:.4f}"
-                    return flask_resp
+                    return flask_resp, None
 
         except requests.exceptions.RequestException as e:
-            refusal = f"Worker {target.clean_host} network error: {e}"
+            refusal = f"Worker {target.name} network error: {e}"
             # A read timeout depends on the request (its own `timeout`, a long prompt), not on the worker's
             # health, so it starts no cooldown; a failure to connect does.
             if not isinstance(e, requests.exceptions.ReadTimeout):
                 cooldown_reason = f"network error: {str(e)[:REFUSAL_REASON_MAX_CHARS]}"
         finally:
-            load.release(target.clean_host)
+            load.release(target.name)
 
         logger.warning(refusal)
         if cooldown_reason is not None and exhaustion is not None:
             seconds, named = exhaustion
-            until = cooldown.record_exhausted(target.clean_host, cooldown_reason, seconds)
+            until = cooldown.record_exhausted(target.name, cooldown_reason, seconds)
             if named:
                 logger.warning(
                     "Worker %s account quota is exhausted: out of selection for %d s, until %s: %s",
-                    target.clean_host, seconds, _iso_utc(until), cooldown_reason
+                    target.name, seconds, _iso_utc(until), cooldown_reason
                 )
             else:
                 logger.warning(
                     "Worker %s account quota is exhausted, the refusal names no reset time: out of selection "
                     "for the default %d s, until %s: %s",
-                    target.clean_host, seconds, _iso_utc(until), cooldown_reason
+                    target.name, seconds, _iso_utc(until), cooldown_reason
                 )
         elif cooldown_reason is not None:
-            cooldown.record(target.clean_host, cooldown_reason)
+            cooldown.record(target.name, cooldown_reason)
             logger.warning(
                 "Worker %s is in cooldown for %d s: %s",
-                target.clean_host, REFUSAL_COOLDOWN_SECONDS, cooldown_reason
+                target.name, REFUSAL_COOLDOWN_SECONDS, cooldown_reason
             )
-        if fallback_config:
-            return _try_fallback(
-                prompt, fallback_config, quota_group, model,
-                statuses, json_schema=json_schema, worker_error=refusal
-            )
-
-        return jsonify({
-            "error": "The worker failed to process the request",
-            "worker_error": refusal,
-        }), 502
+        return None, refusal
 
     return bp

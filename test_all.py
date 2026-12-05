@@ -2156,5 +2156,561 @@ class TestWorkerPoller(unittest.TestCase):
             self.assertEqual(start.call_count, expected)
 
 
+# ---------------------------------------------------------------------------------------------------------------
+# Codex backend and interleave mode
+# ---------------------------------------------------------------------------------------------------------------
+
+from codex_executor import CodexConfig, execute_codex_prompt, parse_codex_events  # noqa: E402
+from codex_limits import parse_codex_rate_limits, seconds_until_reset  # noqa: E402
+from config import InterleaveConfig  # noqa: E402
+from router import InterleaveRotation, WorkerLoad, poll_worker_limits, quota_exhaustion  # noqa: E402
+from worker import create_codex_blueprint  # noqa: E402
+
+CODEX_SUCCESS_STDOUT = "\n".join([
+    '{"type":"thread.started","thread_id":"t-1"}',
+    '{"type":"item.completed","item":{"id":"item_0","type":"error","message":"Code Mode is unavailable"}}',
+    '{"type":"turn.started"}',
+    '{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"{\\"configs\\":[{\\"a\\":1}],\\"notes\\":\\"n\\"}"}}',
+    '{"type":"turn.completed","usage":{"input_tokens":21364,"cached_input_tokens":1000,"output_tokens":2818,'
+    '"reasoning_output_tokens":2184}}',
+])
+CODEX_QUOTA_STDOUT = "\n".join([
+    '{"type":"thread.started","thread_id":"t-2"}',
+    '{"type":"turn.started"}',
+    '{"type":"error","message":"You\'ve hit your usage limit. Upgrade to Pro or try again at 3:45 PM."}',
+    '{"type":"turn.failed","error":{"message":"You\'ve hit your usage limit. Upgrade to Pro or try again at 3:45 PM."}}',
+])
+CODEX_AUTH_STDOUT = "\n".join([
+    '{"type":"thread.started","thread_id":"t-3"}',
+    '{"type":"error","message":"Reconnecting... 5/5 (unexpected status 401 Unauthorized: Missing bearer)"}',
+    '{"type":"turn.failed","error":{"message":"unexpected status 401 Unauthorized: Missing bearer or basic '
+    'authentication in header, url: https://api.openai.com/v1/responses"}}',
+])
+CODEX_EMPTY_STDOUT = "\n".join([
+    '{"type":"thread.started","thread_id":"t-4"}',
+    '{"type":"turn.started"}',
+    '{"type":"turn.completed","usage":{"input_tokens":5000,"cached_input_tokens":0,"output_tokens":0,'
+    '"reasoning_output_tokens":0}}',
+])
+SCHEMA = {"type": "object", "additionalProperties": False, "required": ["configs", "notes"],
+          "properties": {"configs": {"type": "array", "items": {"type": "object"}}, "notes": {"type": "string"}}}
+
+
+def _codex_cfg(**kw):
+    values = dict(binary="/usr/bin/codex", model="gpt-6-luna", reasoning_effort="high", timeout=600)
+    values.update(kw)
+    return CodexConfig(**values)
+
+
+def _proc(stdout, returncode=0, stderr="Reading additional input from stdin...\n"):
+    return MagicMock(stdout=stdout, stderr=stderr, returncode=returncode)
+
+
+class TestCodexExecutor(unittest.TestCase):
+    """`codex exec --json` output parsed into the agy worker's answer shape; failures mapped to agy's HTTP codes."""
+
+    def test_success_with_schema_has_agy_shape(self):
+        with patch("codex_executor.subprocess.run", return_value=_proc(CODEX_SUCCESS_STDOUT)) as run:
+            res = execute_codex_prompt(_codex_cfg(), "the prompt", 600, json_schema=SCHEMA)
+        self.assertEqual(res["status"], "SUCCESS")
+        self.assertEqual(res["structured_output"], {"configs": [{"a": 1}], "notes": "n"})
+        self.assertEqual(res["model"], "gpt-6-luna")
+        self.assertEqual(res["conversation_id"], "t-1")
+        self.assertEqual(res["usage"], {"input_tokens": 21364, "output_tokens": 2818, "total_tokens": 24182,
+                                        "thinking_tokens": 2184, "cache_read_tokens": 1000})
+        cmd = run.call_args.args[0]
+        self.assertEqual(cmd[:2], ["/usr/bin/codex", "exec"])
+        for flag in ("--json", "--ephemeral", "--ignore-user-config", "--skip-git-repo-check", "--output-schema"):
+            self.assertIn(flag, cmd)
+        self.assertEqual(cmd[cmd.index("-s") + 1], "read-only")
+        self.assertEqual(cmd[cmd.index("-m") + 1], "gpt-6-luna")
+        self.assertIn('model_reasoning_effort="high"', cmd)
+        self.assertIn("shell_tool", cmd)
+        self.assertEqual(cmd[-1], "-")
+        self.assertEqual(run.call_args.kwargs["input"], "the prompt")
+        self.assertEqual(run.call_args.kwargs["timeout"], 600)
+
+    def test_schema_file_is_removed_after_the_run(self):
+        seen = {}
+
+        def fake_run(cmd, **kw):
+            path = cmd[cmd.index("--output-schema") + 1]
+            with open(path) as f:
+                seen["schema"] = json.load(f)
+            seen["path"] = path
+            return _proc(CODEX_SUCCESS_STDOUT)
+
+        import os
+        with patch("codex_executor.subprocess.run", side_effect=fake_run):
+            execute_codex_prompt(_codex_cfg(), "p", 600, json_schema=SCHEMA)
+        self.assertEqual(seen["schema"], SCHEMA)
+        self.assertFalse(os.path.exists(seen["path"]))
+
+    def test_usage_limit_is_429(self):
+        with patch("codex_executor.subprocess.run", return_value=_proc(CODEX_QUOTA_STDOUT, returncode=1)):
+            with self.assertRaises(AgyExecutionError) as ctx:
+                execute_codex_prompt(_codex_cfg(), "p", 600, json_schema=SCHEMA)
+        self.assertEqual(ctx.exception.status_code, 429)
+        self.assertIn("usage limit", ctx.exception.message)
+
+    def test_auth_error_is_502(self):
+        with patch("codex_executor.subprocess.run", return_value=_proc(CODEX_AUTH_STDOUT, returncode=1)):
+            with self.assertRaises(AgyExecutionError) as ctx:
+                execute_codex_prompt(_codex_cfg(), "p", 600, json_schema=SCHEMA)
+        self.assertEqual(ctx.exception.status_code, 502)
+        self.assertIn("auth error", ctx.exception.message)
+        self.assertIn("401 Unauthorized", ctx.exception.details["error"])
+        self.assertNotIn("stderr", ctx.exception.details)
+
+    def test_empty_output_is_success_without_structured_output(self):
+        with patch("codex_executor.subprocess.run", return_value=_proc(CODEX_EMPTY_STDOUT)):
+            res = execute_codex_prompt(_codex_cfg(), "p", 600, json_schema=SCHEMA)
+        self.assertEqual(res["status"], "SUCCESS")
+        self.assertNotIn("structured_output", res)
+        self.assertEqual(res["response"], "")
+
+    def test_non_json_message_is_success_without_structured_output(self):
+        out = CODEX_SUCCESS_STDOUT.replace('"text":"{\\"configs', '"text":"sorry {\\"configs')
+        with patch("codex_executor.subprocess.run", return_value=_proc(out)):
+            res = execute_codex_prompt(_codex_cfg(), "p", 600, json_schema=SCHEMA)
+        self.assertNotIn("structured_output", res)
+
+    def test_timeout_is_504(self):
+        import subprocess as sp
+        with patch("codex_executor.subprocess.run", side_effect=sp.TimeoutExpired(cmd="codex", timeout=5)):
+            with self.assertRaises(AgyExecutionError) as ctx:
+                execute_codex_prompt(_codex_cfg(), "p", 5, json_schema=SCHEMA)
+        self.assertEqual(ctx.exception.status_code, 504)
+
+    def test_nonzero_exit_without_turn_failed_is_502(self):
+        with patch("codex_executor.subprocess.run", return_value=_proc("", returncode=2, stderr="boom")):
+            with self.assertRaises(AgyExecutionError) as ctx:
+                execute_codex_prompt(_codex_cfg(), "p", 600)
+        self.assertEqual(ctx.exception.status_code, 502)
+        self.assertIn("boom", ctx.exception.message)
+
+    def test_text_request_has_no_output_schema(self):
+        with patch("codex_executor.subprocess.run", return_value=_proc(CODEX_SUCCESS_STDOUT)) as run:
+            res = execute_codex_prompt(_codex_cfg(), "p", 600)
+        self.assertNotIn("--output-schema", run.call_args.args[0])
+        self.assertNotIn("structured_output", res)
+        self.assertIn("configs", res["response"])
+
+    def test_parse_events_ignores_noise(self):
+        ev = parse_codex_events("banner\n{bad json\n" + CODEX_SUCCESS_STDOUT)
+        self.assertEqual(ev["thread_id"], "t-1")
+        self.assertIsNone(ev["failed"])
+
+
+class TestCodexWorkerEndpoints(unittest.TestCase):
+    def _client(self, tracker):
+        app = Flask(__name__)
+        app.register_blueprint(create_codex_blueprint(tracker, _codex_cfg(timeout=300)))
+        return app.test_client()
+
+    def _tracker(self, group):
+        tracker = MagicMock()
+        tracker.get_limits.return_value = {"updated_at": 1, "groups": {"codex": group}}
+        tracker.codex_group.return_value = group
+        return tracker
+
+    def test_limits_and_chat_ignore_request_model_and_cap_timeout(self):
+        client = self._client(self._tracker({"weekly_remaining": 0.3, "five_hour_remaining": 1.0}))
+        self.assertEqual(client.get("/codex/limits").get_json()["groups"]["codex"]["weekly_remaining"], 0.3)
+        with patch("codex_executor.subprocess.run", return_value=_proc(CODEX_SUCCESS_STDOUT)) as run:
+            res = client.post("/codex/chat", json={"prompt": "p", "model": "Gemini 4 Hydrogen (High)",
+                                                   "effort": "low", "timeout": 600, "json_schema": SCHEMA})
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.get_json()["model"], "gpt-6-luna")
+        cmd = run.call_args.args[0]
+        self.assertEqual(cmd[cmd.index("-m") + 1], "gpt-6-luna")
+        self.assertIn('model_reasoning_effort="high"', cmd)
+        self.assertEqual(run.call_args.kwargs["timeout"], 300)
+
+    def test_usage_limit_refusal_carries_reset_the_router_understands(self):
+        import time as _time
+        reset_ts = int(_time.time()) + 7200
+        tracker = self._tracker({"weekly_remaining": 0.3, "five_hour_remaining": 0.0, "five_hour_reset_ts": reset_ts})
+        with patch("codex_executor.subprocess.run", return_value=_proc(CODEX_QUOTA_STDOUT, returncode=1)), \
+                patch("threading.Thread"):
+            res = self._client(tracker).post("/codex/chat", json={"prompt": "p", "json_schema": SCHEMA})
+        self.assertEqual(res.status_code, 429)
+        self.assertIn("RESOURCE_EXHAUSTED", res.get_json()["error"])
+        seconds, named = quota_exhaustion(res.get_data(as_text=True))
+        self.assertTrue(named)
+        self.assertTrue(7100 <= seconds <= 7200)
+
+
+class TestCodexQuotaParsing(unittest.TestCase):
+    SNAPSHOT = {"ordinaryUsageAllowed": True, "rateLimits": {
+        "limitId": "codex",
+        "primary": {"usedPercent": 25, "windowDurationMins": 300, "resetsAt": 1796511293},
+        "secondary": {"usedPercent": 67, "windowDurationMins": 10080, "resetsAt": 1796908395},
+        "rateLimitReachedType": None, "planType": "plus"}}
+
+    def test_snapshot_gives_remaining_and_resets(self):
+        g = parse_codex_rate_limits(self.SNAPSHOT)
+        self.assertAlmostEqual(g["five_hour_remaining"], 0.75)
+        self.assertAlmostEqual(g["weekly_remaining"], 0.33)
+        self.assertEqual(g["five_hour_reset"], "2026-12-05T22:54:53Z")
+        self.assertEqual(g["weekly_reset_ts"], 1796908395)
+        self.assertFalse(g["limit_reached"])
+
+    def test_limit_reached_zeroes_five_hour(self):
+        snap = json.loads(json.dumps(self.SNAPSHOT))
+        snap["rateLimits"]["rateLimitReachedType"] = "rate_limit_reached"
+        self.assertEqual(parse_codex_rate_limits(snap)["five_hour_remaining"], 0.0)
+        snap = json.loads(json.dumps(self.SNAPSHOT))
+        snap["ordinaryUsageAllowed"] = False
+        self.assertEqual(parse_codex_rate_limits(snap)["five_hour_remaining"], 0.0)
+
+    def test_missing_windows_count_as_used(self):
+        g = parse_codex_rate_limits({"rateLimits": {}})
+        self.assertEqual((g["five_hour_remaining"], g["weekly_remaining"]), (0.0, 0.0))
+
+    def test_seconds_until_reset_takes_the_exhausted_window(self):
+        now = 1_796_500_000
+        snap = json.loads(json.dumps(self.SNAPSHOT))
+        snap["rateLimits"]["secondary"]["usedPercent"] = 100
+        g = parse_codex_rate_limits(snap)
+        self.assertEqual(seconds_until_reset(g, now=now), 1796908395 - now)
+        self.assertIsNone(seconds_until_reset(parse_codex_rate_limits(self.SNAPSHOT), now=now))
+
+    def test_router_polls_codex_endpoint_and_ranks_by_codex_quota(self):
+        target = WorkerTarget("local-codex", "u", "p", url="http://127.0.0.1:8799", backend="codex")
+        resp = MagicMock(status_code=200)
+        resp.json.return_value = {"groups": {"codex": {"weekly_remaining": 0.33, "five_hour_remaining": 0.75}}}
+        with patch("requests.get", return_value=resp) as get:
+            st = poll_worker_limits(target)
+        self.assertEqual(get.call_args.args[0], "http://127.0.0.1:8799/codex/limits")
+        self.assertEqual(st.quota("gemini"), (0.33, 0.75))
+        self.assertEqual(select_best_workers([st], "gemini")[0][1], 0.75)
+        self.assertEqual(st.to_dict()["quotas"]["codex"]["five_hour_remaining"], 0.75)
+        st.codex_5h = 0.0
+        self.assertEqual(select_best_workers([st], "gemini"), [])
+
+
+class TestCodexConfig(unittest.TestCase):
+    BASE = {"is_worker": True, "is_router": True, "default_model": "Gemini 4 Hydrogen (High)", "port": 8799,
+            "user": "selfuser", "password": "selfpass"}
+    CODEX = {"enabled": True, "model": "gpt-6-luna", "reasoning_effort": "high", "timeout": 600, "max_inflight": 3}
+
+    def _validate(self, **extra):
+        data = dict(self.BASE, **extra)
+        with patch("config.resolve_agy_binary", return_value="/usr/bin/agy"), \
+                patch("config.resolve_codex_binary", return_value="/usr/bin/codex"):
+            return validate_config_data(data)
+
+    def _errors(self, **extra):
+        return [m for lvl, m in self._validate(**extra) if lvl == "ERROR"]
+
+    def _load(self, data):
+        import os
+        import yaml
+        with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as f:
+            yaml.safe_dump(data, f)
+            path = f.name
+        try:
+            with patch("config.resolve_agy_binary", return_value="/usr/bin/agy"), \
+                    patch("config.resolve_codex_binary", return_value="/usr/bin/codex"):
+                return load_config(path)
+        finally:
+            os.remove(path)
+
+    def test_valid_codex_section(self):
+        self.assertEqual(self._errors(codex=self.CODEX), [])
+
+    def test_every_codex_key_but_max_inflight_is_required(self):
+        for key in ("model", "reasoning_effort", "timeout"):
+            section = {k: v for k, v in self.CODEX.items() if k != key}
+            self.assertTrue(any(f"'codex.{key}'" in e for e in self._errors(codex=section)), key)
+
+    def test_invalid_codex_values(self):
+        for key, bad in (("reasoning_effort", "extreme"), ("timeout", 0), ("timeout", 99999),
+                         ("max_inflight", 0), ("model", "  "), ("enabled", "maybe")):
+            self.assertTrue(self._errors(codex=dict(self.CODEX, **{key: bad})), (key, bad))
+
+    def test_codex_needs_worker_mode_and_binary(self):
+        data = dict(self.BASE, is_worker=False, workers=[{"host": "w1.example.com", "user": "u", "password": "p"}],
+                    codex=self.CODEX)
+        with patch("config.resolve_codex_binary", return_value=None):
+            errors = [m for lvl, m in validate_config_data(data) if lvl == "ERROR"]
+        self.assertTrue(any("is_worker" in e for e in errors))
+        self.assertTrue(any("codex CLI was not found" in e for e in errors))
+
+    def test_worker_backend_and_cap_validated(self):
+        w = {"host": "w1.example.com", "user": "u", "password": "p"}
+        self.assertTrue(self._errors(workers=[dict(w, backend="claude")]))
+        self.assertTrue(self._errors(workers=[dict(w, max_inflight=-1)]))
+        self.assertEqual(self._errors(workers=[dict(w, backend="codex", max_inflight=2)]), [])
+
+    def test_interleave_validated(self):
+        self.assertTrue(self._errors(interleave={"enabled": True, "codex_every": 0}))
+        self.assertTrue(self._errors(interleave={"enabled": "x"}))
+        self.assertTrue(self._errors(is_router=False, interleave={"enabled": True}))
+        warns = [m for lvl, m in self._validate(interleave={"enabled": True}) if lvl == "WARN"]
+        self.assertTrue(any("no 'codex' worker" in w for w in warns))
+        self.assertEqual(self._errors(codex=self.CODEX, interleave={"enabled": True, "codex_every": 3}), [])
+
+    def test_hybrid_with_codex_offers_local_and_local_codex(self):
+        cfg = self._load(dict(self.BASE, codex=self.CODEX, interleave={"enabled": True},
+                              workers=[{"host": "w1.example.com", "user": "u", "password": "p"},
+                                       {"host": "w1.example.com", "user": "u", "password": "p", "backend": "codex",
+                                        "max_inflight": 2}]))
+        self.assertEqual([w.name for w in cfg.workers], ["local", "local-codex", "w1.example.com", "codex@w1.example.com"])
+        local_codex = cfg.workers[1]
+        self.assertEqual(local_codex.chat_url, "http://127.0.0.1:8799/codex/chat")
+        self.assertEqual(local_codex.max_inflight, 3)
+        self.assertEqual(cfg.workers[3].limits_url, "https://w1.example.com/codex/limits")
+        self.assertEqual(cfg.workers[0].chat_url, "http://127.0.0.1:8799/chat")
+        self.assertEqual(cfg.codex.model, "gpt-6-luna")
+        self.assertEqual(cfg.interleave.codex_every, 2)
+
+    def test_interleave_absent_or_disabled_is_off(self):
+        self.assertIsNone(self._load(dict(self.BASE)).interleave)
+        self.assertIsNone(self._load(dict(self.BASE, interleave={"enabled": False})).interleave)
+        self.assertIsNone(self._load(dict(self.BASE)).codex)
+
+
+class _InterleaveHarness:
+    """Five agy workers G1..G5 and the local Codex C behind a router in interleave mode."""
+
+    AUTH = {"Authorization": "Basic " + base64.b64encode(b"admin:adminpass").decode("ascii")}
+
+    def setUp(self):
+        self.g = [WorkerTarget(f"g{i}.example.com", "u", "p") for i in range(1, 6)]
+        self.c = WorkerTarget("local-codex", "u", "p", url="http://127.0.0.1:8799", backend="codex")
+        self.label = {w.name: f"G{i}" for i, w in enumerate(self.g, 1)}
+        self.label.update({"local-codex": "C", "openai-fallback": "F"})
+        self.by_url = {w.chat_url: w.name for w in self.g + [self.c]}
+        self.quota = {w.name: 0.9 for w in self.g + [self.c]}
+        self.offline = set()
+        self.refusing = {}  # worker name -> (HTTP status, body)
+        self.posted = []
+        self.now = 1_800_000_000.0
+
+    def _app(self, every=2, fallback=True, workers=None, interleave=True):
+        from app import create_app
+        cfg = AppConfig(
+            is_worker=False, is_router=True, port=8799, user="admin", password="adminpass",
+            default_model="Gemini 4 Hydrogen (High)", workers=workers or self.g + [self.c],
+            fallback=FallbackConfig(api_key="sk-test") if fallback else None,
+            interleave=InterleaveConfig(codex_every=every) if interleave else None,
+        )
+        app = create_app(cfg)
+        app.blueprints["router"].refusal_cooldown.clock = lambda: self.now
+        return app
+
+    def _status(self, w, timeout=4.0):
+        if w.name in self.offline:
+            return WorkerStatus(target=w, is_online=False, error="down")
+        q = self.quota[w.name]
+        if w.backend == "codex":
+            return WorkerStatus(target=w, is_online=True, status_code=200, codex_weekly=1.0, codex_5h=q)
+        return WorkerStatus(target=w, is_online=True, status_code=200, gemini_weekly=1.0, gemini_5h=q)
+
+    def _post(self, url, **kwargs):
+        name = self.by_url[url]
+        self.posted.append(self.label[name])
+        m = MagicMock()
+        if name in self.refusing:
+            m.status_code, m.text = self.refusing[name]
+        else:
+            m.status_code = 200
+            m.content = b'{"status": "SUCCESS", "response": "ok"}'
+            m.headers = {"Content-Type": "application/json"}
+        return m
+
+    def _calls(self, app, n):
+        out = []
+        with patch("router.poll_worker_limits", side_effect=self._status), \
+                patch("requests.post", side_effect=self._post), \
+                patch("router.call_openai_fallback",
+                      return_value={"status": "SUCCESS", "response": "fb", "source": "openai-fallback"}):
+            for _ in range(n):
+                res = app.test_client().post("/router/chat", json={"prompt": "test"}, headers=self.AUTH)
+                out.append(self.label[res.headers.get("X-Routed-Worker")])
+        return out
+
+
+class TestInterleaveOrder(_InterleaveHarness, unittest.TestCase):
+    def test_strict_alternation_round_robin(self):
+        self.assertEqual(self._calls(self._app(), 12),
+                         ["G1", "C", "G2", "C", "G3", "C", "G4", "C", "G5", "C", "G1", "C"])
+
+    def test_codex_every_three(self):
+        self.assertEqual(self._calls(self._app(every=3), 9), ["G1", "G2", "C", "G3", "G4", "C", "G5", "G1", "C"])
+
+    def test_codex_answer_headers(self):
+        app = self._app()
+        with patch("router.poll_worker_limits", side_effect=self._status), \
+                patch("requests.post", side_effect=self._post):
+            app.test_client().post("/router/chat", json={"prompt": "x"}, headers=self.AUTH)
+            res = app.test_client().post("/router/chat", json={"prompt": "x"}, headers=self.AUTH)
+        self.assertEqual(res.headers["X-Routed-Worker"], "local-codex")
+        self.assertEqual(res.headers["X-Routed-Model-Group"], "codex")
+
+    def test_dead_gemini_node_drops_out_without_a_gap(self):
+        """Case 1: G2 exhausted, in cooldown or offline: never called, the rotation closes up."""
+        for make_dead in (lambda: self.quota.__setitem__("g2.example.com", 0.0),
+                          lambda: self.offline.add("g2.example.com")):
+            self.setUp()
+            make_dead()
+            self.assertEqual(self._calls(self._app(), 10), ["G1", "C", "G3", "C", "G4", "C", "G5", "C", "G1", "C"])
+            self.assertNotIn("G2", self.posted)
+        self.setUp()
+        app = self._app()
+        app.blueprints["router"].refusal_cooldown.record("g2.example.com", "HTTP 502: blocked")
+        self.assertEqual(self._calls(app, 4), ["G1", "C", "G3", "C"])
+        self.assertNotIn("G2", self.posted)
+
+    def test_node_back_rejoins_at_natural_position_without_burst(self):
+        """Case 2: G2 back after an outage gets its turn after G1 and then once per cycle."""
+        app = self._app()
+        self.quota["g2.example.com"] = 0.0
+        self.assertEqual(self._calls(app, 4), ["G1", "C", "G3", "C"])
+        self.quota["g2.example.com"] = 0.9
+        later = self._calls(app, 20)
+        self.assertEqual(later[:8], ["G4", "C", "G5", "C", "G1", "C", "G2", "C"])
+        self.assertEqual(later.count("G2"), 2)
+
+    def test_codex_exhausted_pauses_alternation_and_resumes(self):
+        """Case 3: no Codex: all calls round-robin over Gemini; Codex back: alternation resumes by itself."""
+        app = self._app()
+        self.quota["local-codex"] = 0.0
+        self.assertEqual(self._calls(app, 6), ["G1", "G2", "G3", "G4", "G5", "G1"])
+        self.quota["local-codex"] = 0.9
+        self.assertEqual(self._calls(app, 4), ["G2", "C", "G3", "C"])
+
+    def test_all_gemini_exhausted_goes_to_codex_within_cap(self):
+        """Case 4: no Gemini: every call to Codex; Codex at its cap or exhausted: fallback."""
+        for name in self.quota:
+            if name != "local-codex":
+                self.quota[name] = 0.0
+        self.c.max_inflight = 2
+        app = self._app()
+        self.assertEqual(self._calls(app, 4), ["C", "C", "C", "C"])
+        app.blueprints["router"].worker_load.inflight["local-codex"] = 2
+        self.assertEqual(self._calls(app, 2), ["F", "F"])
+        app.blueprints["router"].worker_load.inflight["local-codex"] = 0
+        self.quota["local-codex"] = 0.0
+        self.assertEqual(self._calls(app, 1), ["F"])
+
+    def test_turn_node_at_cap_takes_next_in_group_then_other_group(self):
+        """Case 5: G2 at its cap: G3 takes the turn; G2 keeps its place in the next cycle."""
+        self.g[1].max_inflight = 1
+        app = self._app()
+        load = app.blueprints["router"].worker_load
+        load.inflight["g2.example.com"] = 1
+        self.assertEqual(self._calls(app, 4), ["G1", "C", "G3", "C"])
+        load.inflight["g2.example.com"] = 0
+        self.assertEqual(self._calls(app, 8), ["G4", "C", "G5", "C", "G1", "C", "G2", "C"])
+        # The whole agy group at its cap: its turn goes to Codex, the pointer stays usable.
+        for w in self.g:
+            w.max_inflight = 1
+            load.inflight[w.name] = 1
+        self.assertEqual(self._calls(app, 2), ["C", "C"])
+        for w in self.g:
+            load.inflight[w.name] = 0
+        self.assertEqual(self._calls(app, 2), ["G3", "C"])
+
+    def test_refusal_retries_once_on_next_in_order_then_fallback(self):
+        """Case 6: the picked node refuses: it is left out as today, the call retries once, then fallback."""
+        self.refusing["g1.example.com"] = (502, '{"error": "agy failed", "details": {"stderr": "Eligibility check failed"}}')
+        app = self._app()
+        self.assertEqual(self._calls(app, 1), ["C"])
+        self.assertEqual(self.posted, ["G1", "C"])
+        cooling = [c["host"] for c in app.blueprints["router"].refusal_cooldown.active()]
+        self.assertEqual(cooling, ["g1.example.com"])
+        self.posted.clear()
+        self.assertEqual(self._calls(app, 3), ["G2", "C", "G3"])
+        # Both attempts refuse: fallback after exactly two worker calls.
+        self.refusing["g4.example.com"] = (502, "boom")
+        self.refusing["local-codex"] = (502, "boom")
+        self.posted.clear()
+        self.assertEqual(self._calls(app, 1), ["F"])
+        self.assertEqual(self.posted, ["C", "G4"])
+
+    def test_quota_found_by_failed_call_resorts_rotation(self):
+        """Case 7: a 429 RESOURCE_EXHAUSTED keeps the node out until its reset; next calls skip it at once."""
+        self.refusing["local-codex"] = (429, '{"error": "RESOURCE_EXHAUSTED: codex usage limit reached: You\'ve '
+                                             'hit your usage limit. Resets in 7200s."}')
+        app = self._app()
+        self.assertEqual(self._calls(app, 2), ["G1", "G2"])
+        self.assertEqual(self.posted, ["G1", "C", "G2"])
+        exhausted = app.blueprints["router"].refusal_cooldown.exhausted()
+        self.assertEqual([e["host"] for e in exhausted], ["local-codex"])
+        self.assertEqual(self._calls(app, 4), ["G3", "G4", "G5", "G1"])
+        self.assertEqual(self.posted.count("C"), 1)
+        del self.refusing["local-codex"]
+        self.now += 7201
+        # The retry took a turn of its own, so the codex turns now fall on the other parity.
+        self.assertEqual(self._calls(app, 3), ["C", "G2", "C"])
+
+    def test_restart_starts_from_first_node(self):
+        """Case 9: the rotation lives in memory: a new router process starts at G1 again."""
+        self.assertEqual(self._calls(self._app(), 3), ["G1", "C", "G2"])
+        self.assertEqual(self._calls(self._app(), 3), ["G1", "C", "G2"])
+
+    def test_mode_off_keeps_the_old_selection(self):
+        """Interleave off: fewest in flight, then highest 5h quota, as before; no retry after a refusal."""
+        self.quota["g3.example.com"] = 0.99
+        app = self._app(interleave=False, workers=self.g)
+        self.assertEqual(self._calls(app, 3), ["G3", "G3", "G3"])
+        self.assertIsNone(app.blueprints["router"].interleave_rotation)
+        self.refusing["g3.example.com"] = (502, "boom")
+        self.posted.clear()
+        self.assertEqual(self._calls(app, 1), ["F"])
+        self.assertEqual(self.posted, ["G3"])
+
+    def test_health_shows_codex_node_like_the_others(self):
+        self.refusing["local-codex"] = (502, "boom")
+        app = self._app()
+        self._calls(app, 2)
+        health = app.test_client().get("/health").get_json()
+        self.assertEqual([c["host"] for c in health["workers_in_cooldown"]], ["local-codex"])
+        self.assertEqual(health["workers_total"], 6)
+
+
+class TestInterleaveConcurrency(unittest.TestCase):
+    def test_ten_threads_never_share_a_turn(self):
+        """Case 8: 10 threads x 1000 calls: every turn is taken exactly once, so the shares are exact."""
+        g = [WorkerTarget(f"g{i}.example.com", "u", "p") for i in range(1, 6)]
+        c = WorkerTarget("local-codex", "u", "p", backend="codex")
+        ranked = [(WorkerStatus(target=w, is_online=True), 0.9) for w in g + [c]]
+        load = WorkerLoad()
+        rotation = InterleaveRotation(g + [c], InterleaveConfig(codex_every=2))
+        picks = []
+        picks_lock = threading.Lock()
+        barrier = threading.Barrier(10)
+
+        def worker():
+            barrier.wait()
+            for _ in range(1000):
+                item = load.acquire_interleaved(ranked, rotation)
+                name = item[0].target.name
+                with picks_lock:
+                    picks.append(name)
+                load.release(name)
+
+        import sys
+        # Switch threads as often as possible, so an unlocked read-modify-write of the turn would show.
+        interval = sys.getswitchinterval()
+        sys.setswitchinterval(1e-6)
+        try:
+            threads = [threading.Thread(target=worker) for _ in range(10)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        finally:
+            sys.setswitchinterval(interval)
+        self.assertEqual(rotation.calls, 10000)
+        self.assertEqual(picks.count("local-codex"), 5000)
+        for w in g:
+            self.assertEqual(picks.count(w.name), 1000)
+        self.assertTrue(all(v == 0 for v in load.inflight.values()))
+
+
 if __name__ == "__main__":
     unittest.main()

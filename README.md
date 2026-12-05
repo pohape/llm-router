@@ -50,7 +50,7 @@ It allows you to expose local `agy` non-interactive CLI runs over secure HTTPS a
 - **Lightweight Dependencies**: Pure Python using only `Flask`, `Requests`, `PyYAML` and `jsonschema`. No Docker or compilation required.
 - **Instant Limits Endpoint**: `/limits` is served straight from an in-memory cache. Quotas update automatically every 60 seconds in a background thread.
 - **Model-Aware Quota Routing**: Automatically separates Gemini models and Claude/GPT models to route against the correct quota bucket.
-- **One Worker Attempt per Call**: The call goes to exactly one worker. If it refuses (network error or timeout, HTTP 5xx, HTTP 429 quota exhaustion, or — for a request with `json_schema` — a 2xx answer without a `structured_output` that the schema accepts), the router goes straight to the fallback, or answers HTTP 502 with the worker's refusal when no fallback is configured; other workers are not tried. A worker attempt may last up to its timeout (600 s in practice) and refusals are about 1% of calls, so retrying on other workers cost the client minutes; the fallback is paid, but only for those refusals.
+- **One Worker Attempt per Call** (interleave mode: two, see "Interleave mode"): The call goes to exactly one worker. If it refuses (network error or timeout, HTTP 5xx, HTTP 429 quota exhaustion, or — for a request with `json_schema` — a 2xx answer without a `structured_output` that the schema accepts), the router goes straight to the fallback, or answers HTTP 502 with the worker's refusal when no fallback is configured; other workers are not tried. A worker attempt may last up to its timeout (600 s in practice) and refusals are about 1% of calls, so retrying on other workers cost the client minutes; the fallback is paid, but only for those refusals.
 - **OpenAI-Compatible Fallback**: Automatically invokes an external API (OpenAI, OpenRouter, Groq, Together, or local vLLM) when all workers are offline or exhausted, or the picked worker refuses.
 - **Reasoning Model Support**: Supports thinking/reasoning models (such as `o1`, `o3`, or custom reasoning models) with configurable `reasoning_effort` (`"low"`, `"medium"`, `"high"`), set in config only: a request's `effort` targets the agy model variant and is never carried over to the fallback model.
 - **Universal Response Format**: Fallback responses are normalized to match the `agy` worker schema (`response`, `status`, `conversation_id`, `duration_seconds`, `usage.input_tokens`, `usage.output_tokens`, `usage.thinking_tokens`) while preserving standard OpenAI keys (`prompt_tokens`, `completion_tokens`) for complete dual compatibility.
@@ -167,6 +167,17 @@ fallback:
 | `fallback.reasoning_effort` | `string` | No | Reasoning depth for thinking models: `"low"`, `"medium"`, `"high"`. Omit for standard models. |
 | `fallback.timeout` | `int` | No | HTTP request timeout in seconds, 1–600 (default: `120`). The fallback's own budget: it is not reduced by the request's `timeout` nor by the time spent on workers. |
 | `fallback.max_tokens` | `int` | No | Maximum completion tokens. If omitted, uses model default. |
+| `workers[].backend` | `string` | No | `agy` (default) or `codex`: which backend of that node the entry routes to (see "Codex backend"). |
+| `workers[].max_inflight` | `int` | No | Interleave mode only: calls in flight this worker gets at most. Omit = no cap. |
+| `codex` | `object` | No | This node's Codex backend (worker side; see "Codex backend"). |
+| `codex.enabled` | `bool` | Yes* | Enables the Codex backend (*if the `codex` block is present). |
+| `codex.model` | `string` | Yes* | Codex model, e.g. `gpt-6-luna`. No default. |
+| `codex.reasoning_effort` | `string` | Yes* | `low`, `medium`, `high` or `xhigh`. No default. |
+| `codex.timeout` | `int` | Yes* | Seconds, 1–3600: upper bound of one `codex exec` run; the request's `timeout` may cut it shorter. |
+| `codex.max_inflight` | `int` | No | Interleave mode: cap for `local-codex`. |
+| `interleave` | `object` | No | Router side; off when absent (see "Interleave mode"). |
+| `interleave.enabled` | `bool` | Yes* | Turns interleave mode on. |
+| `interleave.codex_every` | `int` | No | Every N-th call is a Codex turn (default `2`: every second call). |
 | `fallback.service_tier` | `string` | No | Sent verbatim as the request's `service_tier` (OpenAI: `"flex"` is half the price of the default tier, slower). Omit for providers without tiers. If the provider answers HTTP 429 to a tiered request (Flex has no spare capacity), the router retries once without `service_tier`, on the provider's default tier. The tier actually served is returned in the response's `service_tier`. |
 
 ---
@@ -445,9 +456,137 @@ When a request arrives at `/router/chat`:
 
 ---
 
+## Codex backend (ChatGPT subscription)
+
+A worker node can offer a second backend next to agy: the Codex CLI (`codex exec`) logged in with a ChatGPT
+subscription. It is enabled by the node's own `codex` section and mounted under `/codex`:
+
+| endpoint | same contract as |
+|---|---|
+| `GET /codex/limits` | `/limits`, with one quota group `codex` |
+| `POST /codex/chat` | `/chat`; the answer has the agy shape (`status`, `response`, `structured_output`, `conversation_id`, `duration_seconds`, `usage.input_tokens` / `output_tokens` / `total_tokens` / `thinking_tokens` / `cache_read_tokens`) plus `model` (the Codex model that answered) |
+
+In hybrid mode the router gets the node's Codex as one more worker named `local-codex` (loopback, the node's own
+credentials), next to `local`. A remote Codex node is listed in `workers` with `backend: codex`; the router calls
+its `/codex/limits` and `/codex/chat` and names it `codex@<host>` (in selection, cooldowns, `/health` and
+`X-Routed-Worker`), so the same host can also be listed as an agy worker. A Codex answer comes back with
+`X-Routed-Worker: local-codex` (or `codex@<host>`), `X-Routed-Model-Group: codex` and `"model": "gpt-6-luna"` in the
+body. The client's request `model` and `effort` are ignored on a Codex node: model and reasoning effort come only
+from `codex.model` / `codex.reasoning_effort`. The run's time limit is the smaller of the request's `timeout` and
+`codex.timeout`.
+
+### The command
+```
+codex exec --json --ephemeral --skip-git-repo-check --ignore-user-config --ignore-rules \
+  -s read-only -C <repo>/codex_workspace -m <codex.model> \
+  -c model_reasoning_effort="<codex.reasoning_effort>" -c web_search="disabled" \
+  -c model_instructions_file="<repo>/codex_instructions.md" \
+  --disable shell_tool --disable unified_exec --disable code_mode_host --disable multi_agent --disable apps \
+  --disable plugins --disable image_generation --disable view_image --disable browser_use --disable computer_use \
+  --disable in_app_browser --disable goals --disable sleep_tool --disable skill_search --disable tool_suggest \
+  --disable hooks --output-schema <temp schema file> -
+```
+- The prompt goes to stdin (`-`), so its size is not limited by argv; stdin must be given, `codex exec` otherwise
+  waits for it.
+- `--ignore-user-config`: the owner's `~/.codex/config.toml` (default model, MCP servers, features) is not loaded;
+  only the login (`~/.codex/auth.json`) is used. Nothing is written to the global config.
+- No tools: the read-only sandbox, web search off and every tool feature disabled. A probe that asked the model to
+  run `ls /` got an answer without any command run. With code mode's host disabled Codex logs one `error` item
+  ("Code Mode is unavailable ... will fail closed"); it is not a failure of the call.
+- `codex_instructions.md` replaces Codex's built-in coding-agent instructions with three lines ("answer directly, no
+  tools, the final message is exactly one JSON object matching the schema"). Measured on a real 33 KB leaf prompt:
+  21 364 input tokens, against 21 388 for the same prompt on agy; with the default instructions a 30-character prompt
+  cost 15 115 input tokens. It also makes the call closer to the paid fallback, which sends the bare prompt.
+- The working root `codex_workspace/` is an empty directory created at the first call (git-ignored). The schema file
+  lives in a private temporary directory removed after the run.
+
+### Output parsing
+`--json` prints one JSON event per line:
+```
+{"type":"thread.started","thread_id":"01a2475b-..."}
+{"type":"turn.started"}
+{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"{\"answer\":\"pong\",\"n\":7}"}}
+{"type":"turn.completed","usage":{"input_tokens":15115,"cached_input_tokens":0,"output_tokens":35,"reasoning_output_tokens":14}}
+```
+and on failure `{"type":"error","message":"..."}` lines and `{"type":"turn.failed","error":{"message":"..."}}`
+(exit code 1). The last `agent_message` is the answer; with a `json_schema` it is parsed into `structured_output`.
+
+| outcome | worker answer | what the router does (as for agy) |
+|---|---|---|
+| success | HTTP 200, `structured_output` | returns it |
+| empty or non-JSON final message | HTTP 200, `status: SUCCESS`, no `structured_output` | refusal without cooldown |
+| usage limit (`usage limit`, `usage_limit_reached`) | HTTP 429, `RESOURCE_EXHAUSTED: ... Resets in <N>s.` (N from the last usage read) | out of selection until the reset |
+| auth expired (`401 Unauthorized`, not logged in) | HTTP 502 `codex auth error: ...` | 15-minute cooldown |
+| other CLI failure | HTTP 502 | 15-minute cooldown |
+| timeout | HTTP 504 | 15-minute cooldown |
+
+The worker puts codex's failure text into `details.error` (not `details.stderr`, which is log noise), so the
+cooldown reason in `/health` shows why.
+
+### Quota polling
+`codex exec --json` carries no rate-limit snapshot (checked with codex-cli 0.172.0). The CLI's app-server, however,
+answers the JSON-RPC request `account/rateLimits/read`, which reads the account's usage from the backend without a
+model call and so costs no quota. Every 60 seconds the worker starts `codex app-server` (stdio), sends `initialize`,
+`initialized` and that request, reads the answer (0.5–11 s) and stops the process. The answer:
+```json
+{"rateLimits": {"primary":   {"usedPercent": 0,  "windowDurationMins": 300,   "resetsAt": 1796511293},
+                "secondary": {"usedPercent": 67, "windowDurationMins": 10080, "resetsAt": 1796908395},
+                "rateLimitReachedType": null, "planType": "plus"},
+ "ordinaryUsageAllowed": true}
+```
+becomes `/codex/limits` → `groups.codex`: `five_hour_remaining` / `weekly_remaining` = `1 - usedPercent/100` of the
+5-hour and the weekly window, their reset times, `limit_reached`. `rateLimitReachedType` set or
+`ordinaryUsageAllowed: false` sets `five_hour_remaining` to 0. The result is cached in memory and in
+`data/codex_limits.json`; the account id of the answer is not kept. The router skips a Codex worker whose 5-hour or
+weekly remaining is 0, exactly as an agy worker; a refusal for the usage limit keeps it out until the reset
+whatever the poll says. After such a refusal the worker re-reads the usage at once.
+
+**Shared quota.** The login, and so the quota, is shared with every interactive Codex session on the same account.
+The router does not use a separate `CODEX_HOME`: that would need a copy of `auth.json`, and two copies of a
+refresh token that rotates on use log each other out. `--ignore-user-config` already keeps the owner's settings out
+of the router's runs; the remaining cost is that the router's calls spend the same 5-hour and weekly limits.
+
+## Interleave mode
+
+`interleave.enabled: true` (router side, off by default; when off, selection is exactly the ordinary one) spreads
+calls between the agy group and the Codex group:
+
+- Workers are grouped by backend, in config order (`local` first in hybrid mode).
+- Call k of this router process (counted from 0) is a Codex turn when `k % codex_every == codex_every - 1`,
+  otherwise an agy turn. With `codex_every: 2` and five agy workers: G1, C, G2, C, G3, C, G4, C, G5, C, G1, …
+- A turn takes the first worker of its group, starting at the group's pointer, that can take the call: online,
+  quota left, not in cooldown, not exhausted, and below its `max_inflight` (if set). The pointer moves just past
+  it. A worker that cannot take the call is skipped; it keeps its place in the cycle, so when it is back the
+  pointer reaches it on its next pass: no gap in the rotation, no burst of catch-up calls.
+- A group with no such worker gives its turn to the other group: Codex exhausted → every call round-robin over
+  the agy workers, alternation resumes by itself when Codex resets; every agy worker exhausted → every call to
+  Codex within its `max_inflight`. No free worker in either group → the fallback (HTTP 503 without one).
+- Turn counter, pointers and in-flight counts change under one lock: concurrent calls never take the same turn.
+- **Refusal:** the refusing worker is treated as today (15-minute cooldown, or out until the quota reset; nothing
+  for a read timeout or an unusable answer), and the call is retried ONCE on the next worker of the interleave
+  order, the refused one excluded — normally a worker of the other group, since the retry takes the next turn.
+  Only a second refusal goes to the fallback. This loses fewer calls to the paid fallback than going straight to
+  it; the price is time: the worst case of one `/router/chat` call becomes `4 s + 2 × timeout + fallback.timeout`.
+  The retry takes a turn of its own, so after a refusal the Codex turns fall on the other parity of the call count.
+  A refusal is seen by the next call at once: the cooldown is recorded before the next selection.
+- The rotation lives in memory: a restart of the router starts again at the first worker of each group. Cooldowns
+  and quota-exhaustion records are in memory too, as before.
+
+**Shares per subscription** with five agy workers and one Codex: `codex_every: N` gives Codex `1/N` of the calls and
+each agy worker `(1 - 1/N) / 5`.
+
+| `codex_every` | Codex | each agy worker |
+|---|---|---|
+| 2 | 50 % | 10 % |
+| 3 | 33 % | 13 % |
+| 4 | 25 % | 15 % |
+| 6 | 17 % | 17 % (even) |
+
+---
+
 ## Testing
 
-Run the comprehensive test suite (137 standard library unittest tests covering YAML configuration parsing, quota tracking, worker ranking, refusal handling, fallback mocking, and Unicode safety):
+Run the comprehensive test suite (176 standard library unittest tests covering the Codex backend, interleave mode, YAML configuration parsing, quota tracking, worker ranking, refusal handling, fallback mocking, and Unicode safety):
 
 ```bash
 venv/bin/python test_all.py -v

@@ -9,6 +9,8 @@ config.json
 
 # Runtime data (cache, limits)
 data/
+# Codex's empty working root, created at the first call
+codex_workspace/
 *.log
 
 # Python cache
