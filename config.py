@@ -7,6 +7,7 @@ import sys
 from typing import Any, Dict, List, Optional, Tuple
 import yaml
 
+from alerts import TELEGRAM_CHAT_ID_RE, TELEGRAM_TOKEN_RE, TelegramConfig
 from codex_executor import VALID_CODEX_EFFORTS, CodexConfig, resolve_codex_binary
 from fallback import (
     DEFAULT_BASE_URL,
@@ -117,6 +118,8 @@ class AppConfig:
     codex: Optional[CodexConfig] = None
     # Interleave selection (router side); None = off, the ordinary selection.
     interleave: Optional[InterleaveConfig] = None
+    # Telegram alerts of the router; None = alerts are only logged.
+    telegram: Optional[TelegramConfig] = None
 
 
 def parse_bool(value: Any) -> Optional[bool]:
@@ -331,6 +334,42 @@ def _validate_interleave_config(data: Dict[str, Any], router_val: Optional[bool]
     return results
 
 
+def _validate_telegram_config(data: Dict[str, Any], router_val: Optional[bool]) -> List[Tuple[str, str]]:
+    """The optional top-level telegram_bot_token / telegram_chat_id: both or neither. Values are never echoed
+    but the chat id."""
+    token = data.get("telegram_bot_token")
+    chat_id = data.get("telegram_chat_id")
+    if token is None and chat_id is None:
+        if router_val:
+            return [("WARN", "Telegram alerts off: set 'telegram_bot_token' and 'telegram_chat_id' to be told when a "
+                             "worker rejects the model or calls go to the paid fallback (alerts are only logged).")]
+        return []
+    results: List[Tuple[str, str]] = []
+    if token is None or chat_id is None:
+        missing = "telegram_chat_id" if token is not None else "telegram_bot_token"
+        return [("ERROR", f"'{missing}' is missing: Telegram alerts need both 'telegram_bot_token' and "
+                          "'telegram_chat_id'.")]
+    if not isinstance(token, str) or not TELEGRAM_TOKEN_RE.match(token.strip()):
+        results.append(("ERROR", "'telegram_bot_token' is not a Bot API token (expected '<bot id>:<secret>')."))
+    if isinstance(chat_id, bool) or not isinstance(chat_id, (int, str)) \
+            or not TELEGRAM_CHAT_ID_RE.match(str(chat_id).strip()):
+        results.append(("ERROR", f"'telegram_chat_id' must be an integer chat id or '@channel' (got: {repr(chat_id)})."))
+    if results:
+        return results
+    if not router_val:
+        return [("WARN", "Telegram keys are set but 'is_router' is false: only the router sends alerts.")]
+    return [("OK", f"Telegram alerts: on, chat {str(chat_id).strip()} (token set).")]
+
+
+def _parse_telegram_config(data: Dict[str, Any]) -> Optional[TelegramConfig]:
+    """The validated Telegram keys, None when absent."""
+    token = data.get("telegram_bot_token")
+    chat_id = data.get("telegram_chat_id")
+    if token is None or chat_id is None:
+        return None
+    return TelegramConfig(bot_token=str(token).strip(), chat_id=str(chat_id).strip())
+
+
 def validate_config_data(data: Dict[str, Any]) -> List[Tuple[str, str]]:
     """Validate configuration dict.
 
@@ -523,6 +562,9 @@ def validate_config_data(data: Dict[str, Any]) -> List[Tuple[str, str]]:
     # 7. Check fallback configuration
     results.extend(_validate_fallback_config(data))
 
+    # 8. Telegram alerts (router side)
+    results.extend(_validate_telegram_config(data, router_val))
+
     return results
 
 
@@ -654,6 +696,7 @@ def load_config(path: Optional[str] = None) -> AppConfig:
         fallback=_parse_fallback_config(data),
         codex=codex_cfg,
         interleave=_parse_interleave_config(data) if is_router else None,
+        telegram=_parse_telegram_config(data) if is_router else None,
     )
 
 

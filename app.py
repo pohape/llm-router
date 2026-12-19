@@ -7,6 +7,7 @@ import sys
 from typing import Optional
 from flask import Flask, jsonify
 
+from alerts import telegram_sender
 from auth import setup_auth
 from config import AppConfig, load_config, resolve_agy_binary
 from codex_limits import CodexLimitsTracker
@@ -110,12 +111,15 @@ def create_app(config: Optional[AppConfig] = None) -> Flask:
             default_model=cfg.default_model,
             fallback_config=cfg.fallback,
             interleave=cfg.interleave,
+            alert_send=telegram_sender(cfg.telegram) if cfg.telegram is not None else None,
         )
         app.register_blueprint(router_bp)
         logger.info(
-            "Router endpoints mounted (/router/status, /router/chat) with %d target worker(s), default_model='%s'",
+            "Router endpoints mounted (/router/status, /router/chat) with %d target worker(s), default_model='%s', "
+            "Telegram alerts %s",
             len(cfg.workers),
-            cfg.default_model
+            cfg.default_model,
+            f"on (chat {cfg.telegram.chat_id})" if cfg.telegram is not None else "off (logged only)"
         )
 
     return app

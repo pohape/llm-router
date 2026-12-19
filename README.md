@@ -178,6 +178,8 @@ fallback:
 | `interleave` | `object` | No | Router side; off when absent (see "Interleave mode"). |
 | `interleave.enabled` | `bool` | Yes* | Turns interleave mode on. |
 | `interleave.codex_every` | `int` | No | Every N-th call is a Codex turn (default `2`: every second call). |
+| `telegram_bot_token` | `string` | No | Router side: Bot API token (`<bot id>:<secret>`) for the alerts (see "Telegram alerts"). Both Telegram keys or neither. |
+| `telegram_chat_id` | `int`/`string` | No | Router side: chat the alerts go to (an integer id or `@channel`). |
 | `fallback.service_tier` | `string` | No | Sent verbatim as the request's `service_tier` (OpenAI: `"flex"` is half the price of the default tier, slower). Omit for providers without tiers. If the provider answers HTTP 429 to a tiered request (Flex has no spare capacity), the router retries once without `service_tier`, on the provider's default tier. The tier actually served is returned in the response's `service_tier`. |
 
 ---
@@ -451,6 +453,7 @@ When a request arrives at `/router/chat`:
    **Background worker poll**: a router process also polls every worker's `/limits` every 60 seconds in a daemon thread (`WORKER_POLL_INTERVAL_SECONDS`, the same call and 4-second timeout as step 2; in hybrid mode the node's own worker is polled over loopback like the rest). The result feeds only `/health`: a worker is listed in `workers_offline` after 3 failed polls in a row (`WORKER_OFFLINE_AFTER_FAILED_POLLS`) and leaves the list on the first successful poll; only these two changes are logged. Selection does not read it — each request still polls the workers itself, because it needs quotas fresher than a minute. An exception in a cycle is logged and the thread goes on; if no cycle completes for 5 minutes (`POLLER_STALE_SECONDS`), `/health` reports `degraded` with `poller_stale`.
 6. **OpenAI-Compatible Fallback**:
    If no workers have sufficient weekly quota, all workers are offline, or the picked worker refuses, the router transparently executes the prompt via the configured fallback API provider. Without a fallback the answer is HTTP 503 (no worker available) or HTTP 502 with the worker's refusal in `worker_error`. The fallback uses `fallback.reasoning_effort` and `fallback.timeout` from config, whatever the request says.
+   **Telegram alerts** (`alerts.py`; with `telegram_bot_token` and `telegram_chat_id` set, else only logged as `ALERT`): (a) a refusal whose text says agy does not know the model (`invalid model selection ... is not recognized as a known model`) is told once per worker and model name, with the rejection text (credential-looking strings cut out) and the hint to run `agy models` on the node and set the stable model code in `default_model`; the worker still gets the ordinary 15-minute cooldown, and its repeats are not told again. (b) A call that goes to the paid fallback because no worker can take one (all offline, without quota, exhausted or in cooldown) is told once, with each worker's state. Reason: on 19.12.2026 agy 1.6.1 renamed the model's display name, every call failed for over an hour and drained the fallback's balance without anyone being told. A worker's 2xx answer re-arms its model alerts and the fallback alert; a restart of the router re-arms both. Messages are sent from a daemon thread, so a slow Telegram never delays a call.
 7. **Time budget**:
    The request's `timeout` (default `300` s) bounds the worker attempt. The fallback then gets `fallback.timeout` in full. Worst case of one `/router/chat` call: `4 s (limits poll) + timeout + fallback.timeout`; with `timeout: 600` and `fallback.timeout: 600` that is 4 + 600 + 600 = 1204 s. A client's HTTP timeout must be at least that sum.
 
@@ -586,7 +589,7 @@ each agy worker `(1 - 1/N) / 5`.
 
 ## Testing
 
-Run the comprehensive test suite (176 standard library unittest tests covering the Codex backend, interleave mode, YAML configuration parsing, quota tracking, worker ranking, refusal handling, fallback mocking, and Unicode safety):
+Run the comprehensive test suite (193 standard library unittest tests covering the Codex backend, interleave mode, Telegram alerts, YAML configuration parsing, quota tracking, worker ranking, refusal handling, fallback mocking, and Unicode safety):
 
 ```bash
 venv/bin/python test_all.py -v

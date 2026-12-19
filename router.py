@@ -18,6 +18,7 @@ from referencing.exceptions import Unresolvable
 from referencing.jsonschema import DRAFT202012
 import requests
 
+from alerts import RouterAlerts
 from config import BACKEND_AGY, BACKEND_CODEX, InterleaveConfig, WorkerTarget
 from fallback import FallbackConfig, FallbackError, call_openai_fallback, schema_is_strict_compatible
 
@@ -405,6 +406,29 @@ def quota_exhaustion(text: str) -> Optional[Tuple[int, bool]]:
     return min(seconds, QUOTA_EXHAUSTED_MAX_SECONDS), True
 
 
+# A refusal saying the worker's agy does not know the model it was sent (19.12.2026: agy 1.6.1 renamed the display
+# name "Gemini 4 Hydrogen (Medium)" and every call failed for over an hour, all of them going to the paid fallback):
+#   error: invalid model selection (--model "Gemini 4 Hydrogen (Medium)" --effort ""): model Gemini 4 Hydrogen
+#   (Medium) is not recognized as a known model or custom model in settings
+# The worker gets the ordinary cooldown; the router also sends one alert per worker and model name.
+MODEL_NOT_RECOGNIZED_MARKERS = ("invalid model selection", "is not recognized as a known model")
+_REJECTED_MODEL_FLAG_RE = re.compile(r'--model\s+"([^"]+)"')
+# The greedy prefix makes the match start at the last "model" before the phrase.
+_REJECTED_MODEL_PHRASE_RE = re.compile(r".*\bmodel\s+(.+?)\s+is not recognized", re.DOTALL)
+
+
+def model_not_recognized(text: str) -> Optional[str]:
+    """The model name a refusal says the worker does not recognize ("" if the text names none), None if it is
+    no such refusal."""
+    if not any(marker in text for marker in MODEL_NOT_RECOGNIZED_MARKERS):
+        return None
+    for regex in (_REJECTED_MODEL_FLAG_RE, _REJECTED_MODEL_PHRASE_RE):
+        match = regex.search(text)
+        if match is not None:
+            return match.group(1).strip()
+    return ""
+
+
 class RefusalCooldown:
     """In-memory record of workers out of selection after a refusal, per router process: an ordinary
     refusal for REFUSAL_COOLDOWN_SECONDS, an exhausted account quota until its reset.
@@ -560,6 +584,7 @@ def create_router_blueprint(
     default_model: str,
     fallback_config: Optional[FallbackConfig] = None,
     interleave: Optional[InterleaveConfig] = None,
+    alert_send: Optional[Callable[[str], None]] = None,
 ) -> Blueprint:
     if not default_model or not isinstance(default_model, str) or not default_model.strip():
         raise ValueError("default_model is required and must be a non-empty string")
@@ -570,6 +595,8 @@ def create_router_blueprint(
     bp.worker_load = load
     cooldown = RefusalCooldown()
     bp.refusal_cooldown = cooldown
+    alerts = RouterAlerts(send=alert_send)
+    bp.alerts = alerts
     # None = interleave mode off: the ordinary selection (fewest in flight, then highest 5h quota).
     rotation = InterleaveRotation(workers, interleave) if interleave is not None else None
     bp.interleave_rotation = rotation
@@ -703,6 +730,7 @@ def create_router_blueprint(
         if not ranked:
             # No eligible workers — try fallback if configured
             if fallback_config:
+                alerts.fallback_only(fallback_config.model, _workers_state(statuses, quota_group, cooling, exhausted))
                 return _try_fallback(
                     prompt, fallback_config, quota_group, model,
                     statuses, json_schema=json_schema
@@ -763,6 +791,27 @@ def create_router_blueprint(
             "worker_error": refusal,
         }), 502
 
+    def _workers_state(
+        statuses: List[WorkerStatus],
+        quota_group: str,
+        cooling: Dict[str, Dict[str, str]],
+        exhausted: Dict[str, Dict[str, str]],
+    ) -> str:
+        """Why each worker could not take the call, one clause per worker, for the fallback alert."""
+        parts = []
+        for ws in sorted(statuses, key=lambda s: s.target.name):
+            name = ws.target.name
+            if name in exhausted:
+                parts.append(f"{name}: account quota exhausted until {exhausted[name]['until']}")
+            elif name in cooling:
+                parts.append(f"{name}: refused a call, out until {cooling[name]['until']} "
+                             f"({cooling[name]['reason'][:120]})")
+            elif not ws.is_online:
+                parts.append(f"{name}: offline")
+            else:
+                parts.append(f"{name}: no {quota_group} quota left")
+        return "; ".join(parts) or "none configured"
+
     def _attempt(
         worker_status: WorkerStatus,
         five_hour_rem: float,
@@ -802,15 +851,18 @@ def create_router_blueprint(
                     f"Worker {target.name} returned HTTP {resp.status_code}: "
                     f"{resp.text[:150]}"
                 )
-                cooldown_reason = (
-                    f"HTTP {resp.status_code}: {worker_error_text(resp.text)[:REFUSAL_REASON_MAX_CHARS]}"
-                )
+                rejection_text = worker_error_text(resp.text)
+                cooldown_reason = f"HTTP {resp.status_code}: {rejection_text[:REFUSAL_REASON_MAX_CHARS]}"
                 exhaustion = quota_exhaustion(resp.text)
+                rejected_model = model_not_recognized(rejection_text)
+                if rejected_model is not None:
+                    alerts.model_rejected(target.name, rejected_model or model, rejection_text)
             else:
                 refusal = None
                 if 200 <= resp.status_code < 300:
                     # The worker ran the call: whatever the answer is worth, it is not blocked.
                     cooldown.clear(target.name)
+                    alerts.worker_answered(target.name)
                 response_data = resp.content
                 if schema_validator is not None and 200 <= resp.status_code < 300:
                     worker_status_word, reason = structured_output_refusal(response_data, schema_validator)

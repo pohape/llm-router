@@ -58,6 +58,13 @@ workers:
 #   enabled: true
 #   codex_every: 2              # every N-th call is a codex turn (2 = every second call, codex takes 50%)
 
+# Telegram alerts (optional, router side; both keys or neither). Sent once per outage: a worker that rejects the
+# model it is sent (agy "invalid model selection ... is not recognized"), once per worker and model until that worker
+# answers a call; and calls going to the paid fallback because no worker can take them, once until a worker answers.
+# Without the keys the alerts are only logged.
+# telegram_bot_token: "123456789:your-bot-token"
+# telegram_chat_id: -1001234567890
+
 # External API Fallback (optional, used in Router mode)
 # Automatically called when all workers are offline or their quotas are exhausted.
 fallback:

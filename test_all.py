@@ -1950,6 +1950,235 @@ class TestQuotaExhaustedRefusal(_RefusalHarness, unittest.TestCase):
         self.assertEqual(data["status"], "ok")
 
 
+class TestModelNotRecognizedAlert(_RefusalHarness, unittest.TestCase):
+    """A worker whose agy does not know the model it is sent is told once per worker and model, until it answers."""
+
+    # The worker's body on falkenstein, 19.12.2026 22:04 UTC, after agy 1.6.1 renamed the model's display name.
+    REJECTION = json.dumps({"error": "agy failed", "details": {"returncode": 1, "stderr": (
+        'error: invalid model selection (--model "Gemini 4 Hydrogen (Medium)" --effort ""): model Gemini 4 '
+        'Hydrogen (Medium) is not recognized as a known model or custom model in settings')}})
+
+    def setUp(self):
+        super().setUp()
+        self.refusal_body = {"w1.example.com": self.REJECTION}
+        self.sent = []
+
+    def _app(self, workers=None, fallback=True):
+        app = super()._app(workers=workers, fallback=fallback)
+        app.blueprints["router"].alerts.send = self.sent.append
+        return app
+
+    def _model_alerts(self):
+        return [m for m in self.sent if "does not recognize the model" in m]
+
+    def test_not_recognized_sends_exactly_one_alert(self):
+        app = self._app()
+        self.assertEqual(self._chat(app), "openai-fallback")
+        self.assertEqual(len(self.sent), 1)
+        text = self.sent[0]
+        self.assertIn("worker w1.example.com does not recognize the model", text)
+        self.assertIn("Model: Gemini 4 Hydrogen (Medium)", text)
+        self.assertIn("is not recognized as a known model", text)
+        self.assertIn("run `agy models` on the node and set the stable model code in default_model", text)
+        self.assertNotIn("secretpass", text)
+        # The worker still gets the ordinary cooldown.
+        self.assertEqual([c["host"] for c in app.blueprints["router"].refusal_cooldown.active()], ["w1.example.com"])
+
+    def test_repeat_rejection_sends_no_second_alert(self):
+        from router import REFUSAL_COOLDOWN_SECONDS
+        app = self._app()
+        self._chat(app)
+        for _ in range(3):
+            self.now += REFUSAL_COOLDOWN_SECONDS
+            self.assertEqual(self._chat(app), "openai-fallback")
+        self.assertEqual(self.posted.count("https://w1.example.com/chat"), 4)
+        self.assertEqual(len(self._model_alerts()), 1)
+
+    def test_worker_answer_rearms_the_latch(self):
+        from router import REFUSAL_COOLDOWN_SECONDS
+        app = self._app()
+        self._chat(app)
+        self.now += REFUSAL_COOLDOWN_SECONDS
+        self.refusing.clear()
+        self.assertEqual(self._chat(app), "w1.example.com")
+        self.assertEqual(len(self._model_alerts()), 1)
+        self.refusing.add("w1.example.com")
+        self.assertEqual(self._chat(app), "openai-fallback")
+        self.assertEqual(len(self._model_alerts()), 2)
+
+    def test_another_worker_answering_does_not_rearm(self):
+        from router import REFUSAL_COOLDOWN_SECONDS
+        app = self._app()
+        self._chat(app)
+        self.assertEqual(self._chat(app), "w2.example.com")
+        self.now += REFUSAL_COOLDOWN_SECONDS
+        self._chat(app)
+        self.assertEqual(len(self._model_alerts()), 1)
+
+    def test_each_worker_and_model_name_is_told_once(self):
+        from router import REFUSAL_COOLDOWN_SECONDS
+        app = self._app()
+        self.refusing.add("w2.example.com")
+        self.refusal_body["w2.example.com"] = self.REJECTION
+        self._chat(app)
+        self._chat(app)
+        self.assertEqual(len(self._model_alerts()), 2)
+        self.now += REFUSAL_COOLDOWN_SECONDS
+        self.refusal_body["w1.example.com"] = self.REJECTION.replace("(Medium)", "(High)")
+        self._chat(app)
+        alerts = self._model_alerts()
+        self.assertEqual(len(alerts), 3)
+        self.assertIn("Model: Gemini 4 Hydrogen (High)", alerts[2])
+
+    def test_other_refusals_send_no_model_alert(self):
+        app = self._app()
+        self.refusal_body = {}
+        self._chat(app)
+        self.assertEqual(self.sent, [])
+
+    def test_rejection_text_is_redacted(self):
+        app = self._app()
+        self.refusal_body["w1.example.com"] = json.dumps({"error": "agy failed", "details": {"stderr": (
+            'error: invalid model selection (--model "m1" --effort ""): model m1 is not recognized as a known model '
+            "api_key=sk-proj-abcdefghijklmnop Authorization: Bearer abc.def.ghi token=123456:XYZsecretvalue")}})
+        self._chat(app)
+        text = self.sent[0]
+        self.assertIn("Model: m1", text)
+        for leaked in ("sk-proj-abcdefghijklmnop", "abc.def.ghi", "XYZsecretvalue"):
+            self.assertNotIn(leaked, text)
+
+    def test_alert_is_logged_when_telegram_is_not_configured(self):
+        app = super()._app()
+        with self.assertLogs("llm-router.alerts", level="WARNING") as logs:
+            self._chat(app)
+        self.assertTrue(any("Telegram not configured" in line and "w1.example.com" in line for line in logs.output))
+
+
+class TestFallbackOnlyAlert(_RefusalHarness, unittest.TestCase):
+    """Calls going to the paid fallback because no worker can take them are told once until a worker answers."""
+
+    def setUp(self):
+        super().setUp()
+        self.refusing = {"w1.example.com", "w2.example.com"}
+        self.sent = []
+
+    def _app(self, workers=None, fallback=True):
+        app = super()._app(workers=workers, fallback=fallback)
+        app.blueprints["router"].alerts.send = self.sent.append
+        return app
+
+    def test_no_free_worker_alerts_once_per_outage(self):
+        from router import REFUSAL_COOLDOWN_SECONDS
+        app = self._app()
+        # Two refusals put both workers into cooldown; a refused call's own fallback is not the alert.
+        self._chat(app)
+        self._chat(app)
+        self.assertEqual(self.sent, [])
+        for _ in range(3):
+            self.assertEqual(self._chat(app), "openai-fallback")
+        self.assertEqual(len(self.sent), 1)
+        text = self.sent[0]
+        self.assertIn("calls go to the paid fallback (gpt-4o-mini)", text)
+        self.assertIn("w1.example.com: refused a call, out until 2027-01-15T08:15:00Z", text)
+        self.assertIn("w2.example.com: refused a call", text)
+        # Recovery re-arms the latch: the next outage is told again.
+        self.now += REFUSAL_COOLDOWN_SECONDS
+        self.refusing.clear()
+        self.assertEqual(self._chat(app), "w1.example.com")
+        self.refusing = {"w1.example.com", "w2.example.com"}
+        self.now += REFUSAL_COOLDOWN_SECONDS
+        self._chat(app)
+        self._chat(app)
+        self._chat(app)
+        self._chat(app)
+        self.assertEqual(len(self.sent), 2)
+
+    def test_offline_and_quota_states_are_named(self):
+        app = self._app()
+        self.statuses["w1.example.com"] = WorkerStatus(target=self.w1, is_online=False, status_code=None)
+        self.statuses["w2.example.com"] = WorkerStatus(target=self.w2, is_online=True, status_code=200,
+                                                       gemini_weekly=1.0, gemini_5h=0.0)
+        self.assertEqual(self._chat(app), "openai-fallback")
+        self.assertEqual(self.posted, [])
+        self.assertIn("Workers: w1.example.com: offline; w2.example.com: no gemini quota left", self.sent[0])
+
+    def test_no_alert_without_fallback(self):
+        app = self._app(workers=[self.w1], fallback=False)
+        self._chat(app)
+        with patch("router.poll_worker_limits", side_effect=lambda w, timeout=4.0: self.statuses[w.clean_host]), \
+                patch("requests.post", side_effect=self._post):
+            res = app.test_client().post("/router/chat", json={"prompt": "test"}, headers=self.AUTH)
+        self.assertEqual(res.status_code, 503)
+        self.assertEqual(self.sent, [])
+
+
+class TestModelNotRecognizedParsing(unittest.TestCase):
+    def test_names(self):
+        from router import model_not_recognized
+        self.assertEqual(model_not_recognized(
+            'error: invalid model selection (--model "Gemini 4 Hydrogen (Medium)" --effort ""): model Gemini 4 '
+            "Hydrogen (Medium) is not recognized as a known model or custom model in settings"),
+            "Gemini 4 Hydrogen (Medium)")
+        self.assertEqual(model_not_recognized("model foo-1 is not recognized as a known model"), "foo-1")
+        self.assertEqual(model_not_recognized("error: invalid model selection"), "")
+        # The raw JSON body escapes the quotes: the phrase still names the model.
+        self.assertEqual(model_not_recognized(
+            'invalid model selection (--model \\"X (Low)\\" --effort \\"\\"): model X (Low) is not recognized '
+            "as a known model"), "X (Low)")
+        self.assertIsNone(model_not_recognized("error: Eligibility check failed"))
+        self.assertIsNone(model_not_recognized("error: Individual quota reached. Resets in 2h"))
+
+
+class TestTelegramConfig(unittest.TestCase):
+    BASE = {"is_worker": False, "is_router": True, "port": 8741, "user": "u", "password": "p",
+            "default_model": "gemini-4-hydrogen-medium",
+            "workers": [{"host": "w1.example.com", "user": "u", "password": "p"}]}
+    TOKEN = "123456789:" + "A" * 35
+
+    def _results(self, **extra):
+        return [(lvl, msg) for lvl, msg in validate_config_data({**self.BASE, **extra}) if "elegram" in msg]
+
+    def test_absent_is_a_warning(self):
+        self.assertEqual([lvl for lvl, _ in self._results()], ["WARN"])
+
+    def test_one_key_only_is_an_error(self):
+        self.assertEqual(self._results(telegram_bot_token=self.TOKEN)[0][0], "ERROR")
+        self.assertEqual(self._results(telegram_chat_id=-100123)[0][0], "ERROR")
+
+    def test_invalid_values_are_errors_and_the_token_is_not_echoed(self):
+        res = self._results(telegram_bot_token="YOUR_TELEGRAM_BOT_TOKEN", telegram_chat_id="me")
+        self.assertEqual([lvl for lvl, _ in res], ["ERROR", "ERROR"])
+        self.assertNotIn("YOUR_TELEGRAM_BOT_TOKEN", " ".join(msg for _, msg in res))
+
+    def test_valid_keys_are_ok_and_loaded(self):
+        res = self._results(telegram_bot_token=self.TOKEN, telegram_chat_id=-100123)
+        self.assertEqual([lvl for lvl, _ in res], ["OK"])
+        self.assertNotIn(self.TOKEN, res[0][1])
+        import yaml
+        with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as f:
+            yaml.safe_dump({**self.BASE, "telegram_bot_token": self.TOKEN, "telegram_chat_id": -100123}, f)
+        cfg = load_config(f.name)
+        self.assertEqual((cfg.telegram.bot_token, cfg.telegram.chat_id), (self.TOKEN, "-100123"))
+        self.assertNotIn(self.TOKEN, repr(cfg))
+        from app import create_app
+        self.assertIsNotNone(create_app(cfg).blueprints["router"].alerts.send)
+
+    def test_send_posts_to_the_bot_api_and_hides_the_token_on_failure(self):
+        from alerts import TelegramConfig, send_telegram
+        cfg = TelegramConfig(bot_token=self.TOKEN, chat_id="-100123")
+        ok = MagicMock(status_code=200)
+        with patch("alerts.requests.post", return_value=ok) as post:
+            self.assertTrue(send_telegram(cfg, "hello"))
+        self.assertEqual(post.call_args[0][0], f"https://api.telegram.org/bot{self.TOKEN}/sendMessage")
+        self.assertEqual(post.call_args[1]["json"]["chat_id"], "-100123")
+        self.assertEqual(post.call_args[1]["json"]["text"], "hello")
+        err = requests.exceptions.ConnectionError(f"Max retries with url: /bot{self.TOKEN}/sendMessage")
+        with patch("alerts.requests.post", side_effect=err), \
+                self.assertLogs("llm-router.alerts", level="ERROR") as logs:
+            self.assertFalse(send_telegram(cfg, "hello"))
+        self.assertNotIn(self.TOKEN.split(":")[1], " ".join(logs.output))
+
+
 class TestQuotaExhaustionParsing(unittest.TestCase):
     def test_reset_time_parts(self):
         from router import quota_exhaustion
