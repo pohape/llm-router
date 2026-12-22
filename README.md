@@ -563,13 +563,21 @@ calls between the agy group and the Codex group:
   pointer reaches it on its next pass: no gap in the rotation, no burst of catch-up calls.
 - A group with no such worker gives its turn to the other group: Codex exhausted → every call round-robin over
   the agy workers, alternation resumes by itself when Codex resets; every agy worker exhausted → every call to
-  Codex within its `max_inflight`. No free worker in either group → the fallback (HTTP 503 without one).
+  Codex within its `max_inflight`.
+- **A busy worker is waited for, not replaced by the paid fallback.** When workers have quota but every one of
+  them is at its `max_inflight`, the call waits for a slot (up to `SLOT_WAIT_SECONDS` = 1800 s over the whole
+  call, both attempts) and takes its turn when one frees; a waiting call moves neither the turn counter nor a
+  pointer. Only when no slot frees in that time, or no worker has quota at all, the call goes to the fallback
+  (HTTP 503 without one). Before 22.12.2026 a busy group sent the call to the fallback at once: tester2 sends up
+  to 8 calls at a time against Codex's `max_inflight: 3`, so with the agy workers out of quota 1204 of 3789
+  calls on 21.12.2026 were paid for while Codex had quota and refused nothing.
 - Turn counter, pointers and in-flight counts change under one lock: concurrent calls never take the same turn.
 - **Refusal:** the refusing worker is treated as today (15-minute cooldown, or out until the quota reset; nothing
   for a read timeout or an unusable answer), and the call is retried ONCE on the next worker of the interleave
   order, the refused one excluded — normally a worker of the other group, since the retry takes the next turn.
   Only a second refusal goes to the fallback. This loses fewer calls to the paid fallback than going straight to
-  it; the price is time: the worst case of one `/router/chat` call becomes `4 s + 2 × timeout + fallback.timeout`.
+  it; the price is time: the worst case of one `/router/chat` call becomes
+  `4 s + SLOT_WAIT_SECONDS + 2 × timeout + fallback.timeout` (the client's HTTP timeout must cover it).
   The retry takes a turn of its own, so after a refusal the Codex turns fall on the other parity of the call count.
   A refusal is seen by the next call at once: the cooldown is recorded before the next selection.
 - The rotation lives in memory: a restart of the router starts again at the first worker of each group. Cooldowns
@@ -589,7 +597,7 @@ each agy worker `(1 - 1/N) / 5`.
 
 ## Testing
 
-Run the comprehensive test suite (193 standard library unittest tests covering the Codex backend, interleave mode, Telegram alerts, YAML configuration parsing, quota tracking, worker ranking, refusal handling, fallback mocking, and Unicode safety):
+Run the comprehensive test suite (197 standard library unittest tests covering the Codex backend, interleave mode, Telegram alerts, YAML configuration parsing, quota tracking, worker ranking, refusal handling, fallback mocking, and Unicode safety):
 
 ```bash
 venv/bin/python test_all.py -v

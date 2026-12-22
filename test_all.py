@@ -4,6 +4,7 @@ import base64
 import json
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import MagicMock, patch
 from flask import Flask
@@ -2812,18 +2813,64 @@ class TestInterleaveOrder(_InterleaveHarness, unittest.TestCase):
         self.assertEqual(self._calls(app, 4), ["G2", "C", "G3", "C"])
 
     def test_all_gemini_exhausted_goes_to_codex_within_cap(self):
-        """Case 4: no Gemini: every call to Codex; Codex at its cap or exhausted: fallback."""
+        """Case 4: no Gemini: every call to Codex; Codex at its cap for the whole wait, or exhausted: fallback."""
         for name in self.quota:
             if name != "local-codex":
                 self.quota[name] = 0.0
         self.c.max_inflight = 2
         app = self._app()
         self.assertEqual(self._calls(app, 4), ["C", "C", "C", "C"])
+        app.blueprints["router"].slot_wait_seconds = 0.05
         app.blueprints["router"].worker_load.inflight["local-codex"] = 2
+        self.posted.clear()
         self.assertEqual(self._calls(app, 2), ["F", "F"])
+        self.assertEqual(self.posted, [])
         app.blueprints["router"].worker_load.inflight["local-codex"] = 0
         self.quota["local-codex"] = 0.0
         self.assertEqual(self._calls(app, 1), ["F"])
+
+    def test_codex_at_cap_is_waited_for_not_sent_to_fallback(self):
+        """No Gemini and Codex at its cap: the call waits for a slot and goes to Codex when one frees."""
+        for name in self.quota:
+            if name != "local-codex":
+                self.quota[name] = 0.0
+        self.c.max_inflight = 2
+        app = self._app()
+        load = app.blueprints["router"].worker_load
+        rotation = app.blueprints["router"].interleave_rotation
+        load.inflight["local-codex"] = 2
+        calls_before = rotation.calls
+        threading.Timer(0.2, load.release, args=("local-codex",)).start()
+        started = time.monotonic()
+        self.assertEqual(self._calls(app, 1), ["C"])
+        self.assertGreaterEqual(time.monotonic() - started, 0.15)
+        self.assertEqual(self.posted, ["C"])
+        # The waiting call took one turn, when the slot freed, and gave its own slot back.
+        self.assertEqual(rotation.calls, calls_before + 1)
+        self.assertEqual(load.inflight["local-codex"], 1)
+
+    def test_retry_after_refusal_waits_for_codex_slot(self):
+        """The turn's worker refuses and the only other worker is Codex at its cap: the retry waits for it."""
+        for name in self.quota:
+            if name not in ("local-codex", "g1.example.com"):
+                self.quota[name] = 0.0
+        self.refusing["g1.example.com"] = (502, "boom")
+        self.c.max_inflight = 1
+        app = self._app()
+        load = app.blueprints["router"].worker_load
+        load.inflight["local-codex"] = 1
+        threading.Timer(0.2, load.release, args=("local-codex",)).start()
+        self.assertEqual(self._calls(app, 1), ["C"])
+        self.assertEqual(self.posted, ["G1", "C"])
+
+    def test_no_eligible_worker_does_not_wait(self):
+        """Nobody has quota: straight to the fallback, the slot wait is for busy workers only."""
+        for name in self.quota:
+            self.quota[name] = 0.0
+        app = self._app()
+        started = time.monotonic()
+        self.assertEqual(self._calls(app, 1), ["F"])
+        self.assertLess(time.monotonic() - started, 5)
 
     def test_turn_node_at_cap_takes_next_in_group_then_other_group(self):
         """Case 5: G2 at its cap: G3 takes the turn; G2 keeps its place in the next cycle."""
@@ -2939,6 +2986,41 @@ class TestInterleaveConcurrency(unittest.TestCase):
         for w in g:
             self.assertEqual(picks.count(w.name), 1000)
         self.assertTrue(all(v == 0 for v in load.inflight.values()))
+
+    def test_more_callers_than_the_cap_all_get_a_slot(self):
+        """8 threads against a Codex capped at 3 and no agy worker: nobody is turned away, the cap holds."""
+        c = WorkerTarget("local-codex", "u", "p", backend="codex", max_inflight=3)
+        ranked = [(WorkerStatus(target=c, is_online=True), 0.9)]
+        load = WorkerLoad()
+        rotation = InterleaveRotation([c], InterleaveConfig(codex_every=2))
+        seen = {"now": 0, "max": 0, "turned_away": 0, "served": 0}
+        seen_lock = threading.Lock()
+
+        def worker():
+            for _ in range(50):
+                item = load.acquire_interleaved(ranked, rotation, wait_until=time.monotonic() + 30)
+                with seen_lock:
+                    if item is None:
+                        seen["turned_away"] += 1
+                        continue
+                    seen["now"] += 1
+                    seen["max"] = max(seen["max"], seen["now"])
+                time.sleep(0.001)
+                with seen_lock:
+                    seen["now"] -= 1
+                    seen["served"] += 1
+                load.release("local-codex")
+
+        threads = [threading.Thread(target=worker) for _ in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(seen["turned_away"], 0)
+        self.assertEqual(seen["served"], 400)
+        self.assertEqual(seen["max"], 3)
+        self.assertEqual(rotation.calls, 400)
+        self.assertEqual(load.inflight["local-codex"], 0)
 
 
 if __name__ == "__main__":

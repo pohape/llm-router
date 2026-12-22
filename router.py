@@ -252,7 +252,8 @@ class WorkerLoad:
     """
 
     def __init__(self) -> None:
-        self._lock = threading.Lock()
+        # A Condition: a call waiting for a slot below a worker's max_inflight sleeps on it until a release.
+        self._lock = threading.Condition()
         self.inflight: Dict[str, int] = {}
 
     def acquire(self, ranked: List[Tuple[WorkerStatus, float]]) -> Tuple[WorkerStatus, float]:
@@ -276,16 +277,21 @@ class WorkerLoad:
     def release(self, host: str) -> None:
         with self._lock:
             self.inflight[host] -= 1
+            self._lock.notify_all()
 
     def acquire_interleaved(
         self,
         ranked: List[Tuple[WorkerStatus, float]],
         rotation: "InterleaveRotation",
         exclude: Tuple[str, ...] = (),
+        wait_until: Optional[float] = None,
     ) -> Optional[Tuple[WorkerStatus, float]]:
         """Interleave mode: the next candidate of `rotation` among `ranked` (minus `exclude`), counted as in
         flight; None when no candidate can take the call. Turn and pointers advance under the same lock as the
-        in-flight count, so concurrent calls never take the same turn."""
+        in-flight count, so concurrent calls never take the same turn.
+
+        Every candidate at its max_inflight: the call waits for a release until `wait_until` (time.monotonic();
+        None = no waiting) and takes its turn only then, so a waiting call moves neither the turn nor a pointer."""
         by_name = {item[0].target.name: item for item in ranked if item[0].target.name not in exclude}
         with self._lock:
             def free(name: str) -> bool:
@@ -295,6 +301,26 @@ class WorkerLoad:
                 cap = item[0].target.max_inflight
                 return cap is None or self.inflight.get(name, 0) < cap
 
+            waited = False
+            while not any(free(name) for name in by_name):
+                remaining = 0.0 if wait_until is None else wait_until - time.monotonic()
+                if not by_name or remaining <= 0:
+                    if waited:
+                        logger.warning(
+                            "No slot freed in time: every eligible worker is still at its max_inflight (%s)",
+                            ", ".join(f"{n} {self.inflight.get(n, 0)}/{by_name[n][0].target.max_inflight}"
+                                      for n in sorted(by_name)),
+                        )
+                    return None
+                if not waited:
+                    waited = True
+                    logger.info(
+                        "Every eligible worker is at its max_inflight (%s): waiting up to %.0f s for a free slot",
+                        ", ".join(f"{n} {self.inflight.get(n, 0)}/{by_name[n][0].target.max_inflight}"
+                                  for n in sorted(by_name)),
+                        remaining,
+                    )
+                self._lock.wait(remaining)
             name = rotation.next_worker(free)
             if name is None:
                 return None
@@ -338,6 +364,15 @@ class InterleaveRotation:
 
 # Interleave mode: worker attempts per call, the turn's worker plus one retry on the next one in the order.
 INTERLEAVE_ATTEMPTS = 2
+
+# Interleave mode: how long one call waits, over all its attempts, for a slot when every eligible worker is at its
+# max_inflight. A worker with quota left that is merely busy is available: the client sends more calls at once
+# (tester2: 8) than Codex's max_inflight (3), and with the agy workers out of quota the excess went straight to
+# the paid fallback: 1204 of 3789 calls on 21.12.2026 while Codex had quota and was refusing nothing. A slot frees
+# when a call in flight ends, at the latest after its timeout. The worst case of one /router/chat call is
+# 4 s + this wait + INTERLEAVE_ATTEMPTS x timeout + fallback.timeout, and the client's HTTP timeout must cover it
+# (tester2: 3700 s against 4 + 1800 + 2 x 600 + 600 = 3604 s).
+SLOT_WAIT_SECONDS = 1800
 
 # How long a worker that refused a call is left out of selection. A worker whose account is blocked
 # (agy "Eligibility check failed": Google wants a captcha solved) answers /limits normally and keeps the
@@ -600,6 +635,7 @@ def create_router_blueprint(
     # None = interleave mode off: the ordinary selection (fewest in flight, then highest 5h quota).
     rotation = InterleaveRotation(workers, interleave) if interleave is not None else None
     bp.interleave_rotation = rotation
+    bp.slot_wait_seconds = SLOT_WAIT_SECONDS
     # /health tells from these whether any worker can take a call at all.
     bp.worker_hosts = [w.name for w in workers]
 
@@ -746,7 +782,8 @@ def create_router_blueprint(
         # 3. Mode off: exactly one attempt, the picked worker. A refusal goes straight to the fallback (or 502),
         #    never to another worker: an attempt may last the whole timeout, and a chain of them cost clients minutes.
         #    Interleave mode: the turn's worker; after its refusal ONE retry on the next worker of the interleave
-        #    order (the refused one excluded), then the fallback.
+        #    order (the refused one excluded), then the fallback. Eligible workers that are all at their
+        #    max_inflight are waited for (bp.slot_wait_seconds over the whole call) before the fallback.
         if rotation is None:
             worker_status, five_hour_rem = load.acquire(ranked)
             flask_resp, refusal = _attempt(worker_status, five_hour_rem, body, model, quota_group,
@@ -756,8 +793,9 @@ def create_router_blueprint(
         else:
             refused: Tuple[str, ...] = ()
             refusal = None
+            wait_until = time.monotonic() + bp.slot_wait_seconds
             for _ in range(INTERLEAVE_ATTEMPTS):
-                picked = load.acquire_interleaved(ranked, rotation, exclude=refused)
+                picked = load.acquire_interleaved(ranked, rotation, exclude=refused, wait_until=wait_until)
                 if picked is None:
                     break
                 worker_status, five_hour_rem = picked
@@ -767,7 +805,7 @@ def create_router_blueprint(
                     return flask_resp
                 refused += (worker_status.target.name,)
             if refusal is None:
-                # Every eligible worker is at its max_inflight: as when no worker is available.
+                # Every eligible worker stayed at its max_inflight for the whole wait: as when no worker is available.
                 if fallback_config:
                     return _try_fallback(
                         prompt, fallback_config, quota_group, model,
