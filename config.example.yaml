@@ -20,8 +20,26 @@ port: 8741
 user: admin
 password: changeme
 
+# ------------------------------------------------------------------------------
+# Switches. Every component has the same key `enabled`: this node's own backends (`agy`, `codex`, `claude`), each
+# entry of `workers`, the paid `fallback`. The service re-reads this file when it changes (it looks at most once
+# a second): a switch, and every other key but the five below, is in force for the next call WITHOUT a restart;
+# calls in flight end where they are. A file that does not pass check_config.py is refused with one ERROR line
+# in the log and the configuration in force stays. `curl /health` shows every component and its switch.
+# Only `is_worker`, `is_router`, `port`, `user` and `password` (above) need a restart: a change of one is named
+# in a WARNING line and waits for it.
+# ------------------------------------------------------------------------------
+
+# agy backend on THIS node (required when is_worker: true): /limits and /chat. In hybrid mode the router has it
+# as worker 'local'. `enabled: false` switches it off: the endpoints answer HTTP 503, no agy process is started.
+agy:
+  enabled: true
+
 # Target workers list (required if is_router: true)
 # Each entry defines a remote worker node running llm-router in worker mode.
+# Required per worker:
+#   enabled: true or false. A switched-off worker stays in the file, is out of the rotation ring and is neither
+#            called nor polled; what the router knows about its quota is kept for when it is switched on again.
 # Optional per worker:
 #   backend: agy (default), codex or claude. A codex worker is a node whose own config has a `codex` section; the
 #            router calls its /codex/limits and /codex/chat and names it codex@<host>. A claude worker likewise:
@@ -30,19 +48,23 @@ workers:
   - host: llm1.example.com
     user: admin
     password: changeme
+    enabled: true
 
   - host: llm2.example.com
     user: admin
     password: changeme
+    enabled: true
 
   # - host: llm1.example.com
   #   user: admin
   #   password: changeme
   #   backend: codex
+  #   enabled: true
 
 # Codex backend on THIS node (optional, needs is_worker: true and a logged-in `codex` CLI).
 # Mounts /codex/limits and /codex/chat next to agy's /limits and /chat. In hybrid mode the router also gets
-# it as worker 'local-codex'. Every key is required; nothing is defaulted in code.
+# it as worker 'local-codex'. Every key is required; nothing is defaulted in code. The section may be added,
+# changed and switched (`enabled`) while the service runs.
 # codex:
 #   enabled: true
 #   model: gpt-6-luna
@@ -78,6 +100,7 @@ workers:
 
 # External API Fallback (optional, used in Router mode)
 # Automatically called when all workers are offline or their quotas are exhausted.
+# `enabled: false` is "no paid API at all": a call no worker can take then fails (HTTP 503, or 502 after refusals).
 fallback:
   enabled: false
   api_key: sk-your-api-key-here

@@ -1,10 +1,13 @@
 """Configuration loading, validation, and structures for llm-router."""
 
 from dataclasses import dataclass, field
+import logging
 import os
 import shutil
 import sys
-from typing import Any, Dict, List, Optional, Tuple
+import threading
+import time
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 import yaml
 
 from alerts import TELEGRAM_CHAT_ID_RE, TELEGRAM_TOKEN_RE, TelegramConfig
@@ -18,6 +21,8 @@ from fallback import (
     FallbackConfig,
 )
 
+logger = logging.getLogger("llm-router.config")
+
 CONFIG_FILENAME = "config.yaml"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_CONFIG_PATH = os.path.join(BASE_DIR, CONFIG_FILENAME)
@@ -30,6 +35,16 @@ BACKEND_AGY = "agy"
 BACKEND_CODEX = "codex"
 BACKEND_CLAUDE = "claude"
 VALID_BACKENDS = (BACKEND_AGY, BACKEND_CODEX, BACKEND_CLAUDE)
+# The paid API's name in the list of components (/health, the switch lines of the log).
+FALLBACK_COMPONENT_NAME = "fallback"
+# Top-level keys read only at startup (the listening socket, the auth hook, which blueprints are mounted). A change
+# of one in config.yaml is in force after a restart, and the reload says so; every other key is applied hot.
+RESTART_KEYS = ("is_worker", "is_router", "port", "user", "password")
+# The field of a worker endpoint's HTTP 503 body that says "this backend is switched off by the node's config"
+# (worker.py sets it, router.py reads it): not a fault of the worker, so the router starts no cooldown for it.
+SWITCHED_OFF_FIELD = "switched_off"
+# config.yaml is looked at (one stat call) at most this often.
+CONFIG_CHECK_INTERVAL_SECONDS = 1.0
 # Keys that existed before the rotation mode and are refused now, so a config carrying one does not silently lose
 # the behaviour it asked for: the two mode sections, and the cap key of a `workers` entry, `codex` and `claude`.
 REMOVED_MODE_SECTIONS = ("interleave", "priority")
@@ -130,6 +145,12 @@ class AppConfig:
     claude: Optional[ClaudeConfig] = None
     # Telegram alerts of the router; None = alerts are only logged.
     telegram: Optional[TelegramConfig] = None
+    # This node's own agy backend (worker side) is switched on; load_config sets it from `agy.enabled`.
+    agy: bool = True
+    # Every configured component by name, in config order, and whether it is switched on: the node's own backends
+    # (`local`, `local-codex`, `local-claude`), each `workers` entry, the paid `fallback`. `workers`, `codex`,
+    # `claude` and `fallback` above hold only the ones that are on.
+    components: List[Tuple[str, bool]] = field(default_factory=list)
 
 
 def parse_bool(value: Any) -> Optional[bool]:
@@ -258,6 +279,34 @@ def _validate_fallback_config(data: Dict[str, Any]) -> List[Tuple[str, str]]:
 
 def _is_positive_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value >= 1
+
+
+def agy_section_enabled(data: Dict[str, Any]) -> bool:
+    agy = data.get("agy")
+    return isinstance(agy, dict) and parse_bool(agy.get("enabled")) is True
+
+
+def _validate_agy_config(data: Dict[str, Any], worker_val: Optional[bool]) -> List[Tuple[str, str]]:
+    """The worker-side 'agy' section: required on a worker, its `enabled` is the switch of the node's agy backend."""
+    agy = data.get("agy")
+    if agy is None:
+        if worker_val:
+            return [("ERROR", "'agy' is required when 'is_worker' is true: 'agy: {enabled: true}' (enabled: false "
+                              "switches the node's own agy backend off).")]
+        return []
+    if not isinstance(agy, dict):
+        return [("ERROR", "'agy' must be a dictionary object.")]
+    enabled = parse_bool(agy.get("enabled"))
+    if enabled is None:
+        return [("ERROR", f"'agy.enabled' must be true/false, but got: {repr(agy.get('enabled'))}")]
+    if not enabled:
+        return [("OK", "agy backend is explicitly disabled (enabled: false).")]
+    if not worker_val:
+        return [("ERROR", "'agy' is enabled but 'is_worker' is false: the agy backend runs on a worker.")]
+    agy_bin = resolve_agy_binary()
+    if not agy_bin:
+        return [("ERROR", "Worker mode requires 'agy' CLI, but it was not found in PATH or ~/.local/bin/agy")]
+    return [("OK", f"Found 'agy' CLI binary at: {agy_bin}")]
 
 
 def codex_section_enabled(data: Dict[str, Any]) -> bool:
@@ -502,16 +551,7 @@ def validate_config_data(data: Dict[str, Any]) -> List[Tuple[str, str]]:
         results.append(("OK", f"HTTP Basic Auth user: '{user}'"))
 
     # 4. Check worker requirements
-    if worker_val:
-        agy_bin = resolve_agy_binary()
-        if not agy_bin:
-            results.append((
-                "ERROR",
-                "Worker mode requires 'agy' CLI, but it was not found in PATH"
-                " or ~/.local/bin/agy",
-            ))
-        else:
-            results.append(("OK", f"Found 'agy' CLI binary at: {agy_bin}"))
+    results.extend(_validate_agy_config(data, worker_val))
 
     # 5. Check router requirements
     if router_val:
@@ -524,7 +564,7 @@ def validate_config_data(data: Dict[str, Any]) -> List[Tuple[str, str]]:
         else:
             results.append(("OK", f"Router default model: '{default_model.strip()}'"))
 
-        if worker_val:
+        if worker_val and agy_section_enabled(data):
             results.append((
                 "OK",
                 f"Hybrid: the local worker joins routing as '{LOCAL_WORKER_NAME}'"
@@ -599,6 +639,15 @@ def validate_config_data(data: Dict[str, Any]) -> List[Tuple[str, str]]:
                         "ERROR",
                         f"Worker #{idx + 1} 'backend' must be one of {list(VALID_BACKENDS)} (got: {repr(w_backend)}).",
                     ))
+                w_enabled = parse_bool(w.get("enabled"))
+                if w_enabled is None:
+                    results.append((
+                        "ERROR",
+                        f"Worker #{idx + 1} 'enabled' is required: true/false, false switches the worker off "
+                        f"(got: {repr(w.get('enabled'))}).",
+                    ))
+                elif not w_enabled:
+                    results.append(("OK", f"Worker #{idx + 1} is switched off (enabled: false)."))
 
     # 6. Codex and Claude backends (worker side), rotation mode (router side), removed keys
     results.extend(_validate_codex_config(data, worker_val))
@@ -690,8 +739,11 @@ def _parse_fallback_config(data: Dict[str, Any]) -> Optional[FallbackConfig]:
 
 def load_config(path: Optional[str] = None) -> AppConfig:
     """Load and validate configuration, returning AppConfig instance or exiting on fatal error."""
-    config_path = path or DEFAULT_CONFIG_PATH
+    return build_config(read_config_data(path or DEFAULT_CONFIG_PATH))
 
+
+def read_config_data(config_path: str) -> Dict[str, Any]:
+    """The YAML mapping of a config file, not validated yet."""
     if not os.path.exists(config_path):
         raise FileNotFoundError(
             f"Config file not found at: {config_path}\n"
@@ -706,7 +758,11 @@ def load_config(path: Optional[str] = None) -> AppConfig:
 
     if not isinstance(data, dict):
         raise ValueError(f"Config file {config_path} must define a YAML dictionary (got: {type(data).__name__})")
+    return data
 
+
+def build_config(data: Dict[str, Any]) -> AppConfig:
+    """Validate a config mapping (the validation check_config.py prints) and build the AppConfig from it."""
     results = validate_config_data(data)
     errors = [msg for lvl, msg in results if lvl == "ERROR"]
     if errors:
@@ -720,17 +776,27 @@ def load_config(path: Optional[str] = None) -> AppConfig:
     password = str(data.get("password"))
     hybrid = is_worker and is_router
 
+    agy_enabled = is_worker and agy_section_enabled(data)
     codex_cfg = _parse_codex_config(data) if is_worker else None
     claude_cfg = _parse_claude_config(data) if is_worker else None
 
+    components: List[Tuple[str, bool]] = []
+    if is_worker:
+        components.append((LOCAL_WORKER_NAME, agy_enabled))
+        if data.get("codex") is not None:
+            components.append((LOCAL_CODEX_WORKER_NAME, codex_cfg is not None))
+        if data.get("claude") is not None:
+            components.append((LOCAL_CLAUDE_WORKER_NAME, claude_cfg is not None))
+
     workers_list: List[WorkerTarget] = []
     if hybrid:
-        workers_list.append(local_worker_target(port, user, password))
+        if agy_enabled:
+            workers_list.append(local_worker_target(port, user, password))
         if codex_cfg is not None:
             workers_list.append(local_codex_worker_target(port, user, password))
         if claude_cfg is not None:
             workers_list.append(local_claude_worker_target(port, user, password))
-    if data.get("workers") and isinstance(data["workers"], list):
+    if is_router and data.get("workers") and isinstance(data["workers"], list):
         for w in data["workers"]:
             if isinstance(w, dict) and w.get("host"):
                 target = WorkerTarget(
@@ -741,7 +807,14 @@ def load_config(path: Optional[str] = None) -> AppConfig:
                 )
                 if hybrid and is_self_host(target.clean_host, port):
                     continue  # already present as the local worker
-                workers_list.append(target)
+                enabled = parse_bool(w.get("enabled")) is True
+                components.append((target.name, enabled))
+                if enabled:
+                    workers_list.append(target)
+
+    fallback_cfg = _parse_fallback_config(data)
+    if is_router and data.get("fallback") is not None:
+        components.append((FALLBACK_COMPONENT_NAME, fallback_cfg is not None))
 
     raw_default_model = data.get("default_model")
     default_model = str(raw_default_model).strip() if raw_default_model else None
@@ -754,11 +827,13 @@ def load_config(path: Optional[str] = None) -> AppConfig:
         password=password,
         default_model=default_model,
         workers=workers_list,
-        fallback=_parse_fallback_config(data),
+        fallback=fallback_cfg,
         codex=codex_cfg,
         rotation=is_router and rotation_section_enabled(data),
         claude=claude_cfg,
         telegram=_parse_telegram_config(data) if is_router else None,
+        agy=agy_enabled,
+        components=components,
     )
 
 
@@ -786,3 +861,122 @@ def _parse_claude_config(data: Dict[str, Any]) -> Optional[ClaudeConfig]:
         effort=claude["effort"].strip().lower(),
         timeout=claude["timeout"],
     )
+
+
+def config_file_signature(path: str) -> Optional[Tuple[int, int, int]]:
+    """What tells one version of the file from another without reading it: (mtime, size, inode); None = no file."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return st.st_mtime_ns, st.st_size, st.st_ino
+
+
+def _flatten(value: Any, prefix: str = "") -> Iterator[Tuple[str, Any]]:
+    """(dotted key, scalar) of every leaf of a config mapping; a list item is numbered from 1, as 'Worker #1'."""
+    if isinstance(value, dict):
+        for key, item in value.items():
+            yield from _flatten(item, f"{prefix}.{key}" if prefix else str(key))
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            yield from _flatten(item, f"{prefix}[{index + 1}]")
+    else:
+        yield prefix, value
+
+
+def changed_keys(old: Dict[str, Any], new: Dict[str, Any]) -> List[str]:
+    """Dotted names of the keys whose value differs between two config mappings (added and removed included).
+    Names only: a value may be a secret."""
+    flat_old, flat_new = dict(_flatten(old)), dict(_flatten(new))
+    missing = object()
+    return sorted(key for key in flat_old.keys() | flat_new.keys()
+                  if flat_old.get(key, missing) != flat_new.get(key, missing))
+
+
+class ConfigReloader:
+    """Hot reload of config.yaml, the one source of the switches: no restart, no second state store, no endpoint.
+
+    `check()` is called on every request and before every background poll cycle of the router; at most once in
+    CONFIG_CHECK_INTERVAL_SECONDS it stats the file. A new version of the file (mtime, size or inode changed) is
+    read and validated as check_config.py validates it:
+    - valid: `apply` gets the new AppConfig and puts it in force for the next routing decision; a call in flight
+      ends on what it began with. Every component whose `enabled` changed is logged once. A changed key of
+      RESTART_KEYS is not applied (the value read at startup stays in force) and is named in a WARNING;
+    - not valid: the configuration in force stays, one ERROR line says why. That version of the file is not read
+      again: the next line comes only with the next change of the file.
+    """
+
+    def __init__(self, path: str, clock: Callable[[], float] = time.monotonic) -> None:
+        self.path = path
+        self.clock = clock
+        self._lock = threading.Lock()
+        # Taken before the read: a change of the file between the two is seen by the next check.
+        self._seen = config_file_signature(path)
+        self._checked_at = clock()
+        self._data = read_config_data(path)
+        self.config = build_config(self._data)
+        self._startup = {key: self._data.get(key) for key in RESTART_KEYS}
+        # Set by the app: puts a new AppConfig in force.
+        self.apply: Callable[[AppConfig], None] = lambda config: None
+        # For /health: the file's current version was refused; the RESTART_KEYS that differ from the running ones.
+        self.rejected = False
+        self.restart_pending: List[str] = []
+
+    def check(self) -> None:
+        if self.clock() - self._checked_at < CONFIG_CHECK_INTERVAL_SECONDS:
+            return
+        with self._lock:
+            if self.clock() - self._checked_at < CONFIG_CHECK_INTERVAL_SECONDS:
+                return  # another thread has just looked
+            self._checked_at = self.clock()
+            signature = config_file_signature(self.path)
+            if signature == self._seen:
+                return
+            self._seen = signature
+            self._reload()
+
+    def _reload(self) -> None:
+        name = os.path.basename(self.path)
+        try:
+            data = read_config_data(self.path)
+            written = build_config(data)  # the file as it is, restart keys included, must be a valid config
+        except (OSError, ValueError) as e:
+            self.rejected = True
+            logger.error("%s changed but is not valid, the configuration in force stays as it was: %s",
+                         name, " ".join(str(e).split()))
+            return
+        pending = [key for key in RESTART_KEYS if getattr(written, key) != getattr(self.config, key)]
+        effective = dict(data)
+        for key, value in self._startup.items():
+            effective.pop(key, None)
+            if value is not None:
+                effective[key] = value
+        try:
+            config = build_config(effective)
+        except ValueError as e:
+            self.rejected = True
+            logger.error("%s changed and is valid only after a restart (it changes %s), the configuration in force "
+                         "stays as it was: %s", name, ", ".join(pending), " ".join(str(e).split()))
+            return
+        self.rejected = False
+        self.restart_pending = pending
+        for key in pending:
+            logger.warning("%s: '%s' changed, takes effect after restart; the value read at startup stays in force",
+                           name, key)
+        hot = [key for key in changed_keys(self._data, data) if key not in RESTART_KEYS]
+        logger.info("%s reloaded without a restart: %s", name,
+                    "changed " + ", ".join(hot) if hot else "nothing that is applied hot changed")
+        before, after = dict(self.config.components), dict(config.components)
+        for component in sorted(before.keys() | after.keys()):
+            was, now = before.get(component), after.get(component)
+            if was == now:
+                continue
+            if now is None:
+                logger.info("Component %s removed by config", component)
+            elif was is None:
+                logger.info("Component %s added by config, switched %s", component, "on" if now else "off")
+            else:
+                logger.info("Component %s switched %s by config", component, "on" if now else "off")
+        self._data = data
+        self.config = config
+        self.apply(config)

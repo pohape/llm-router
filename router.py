@@ -19,7 +19,7 @@ from referencing.jsonschema import DRAFT202012
 import requests
 
 from alerts import RouterAlerts
-from config import BACKEND_CLAUDE, BACKEND_CODEX, WorkerTarget
+from config import BACKEND_CLAUDE, BACKEND_CODEX, SWITCHED_OFF_FIELD, WorkerTarget
 from fallback import FallbackConfig, FallbackError, call_openai_fallback, schema_is_strict_compatible
 
 logger = logging.getLogger("llm-router.router")
@@ -322,6 +322,11 @@ class WorkerLoad:
             self.inflight[name] = self.inflight.get(name, 0) + 1
             return by_name[name]
 
+    def set_ring(self, rotation: "WorkerRotation", names: List[str]) -> None:
+        """A config reload changed the ring's members: under the lock of a turn, so no call sees half the change."""
+        with self._lock:
+            rotation.set_workers(names)
+
 
 class WorkerRotation:
     """Rotation mode: ONE ring over all workers of every backend (agy, claude, codex) in config order, the
@@ -331,7 +336,9 @@ class WorkerRotation:
     not in cooldown, not out until a quota reset); the pointer then moves just past it. A worker that cannot
     take the call is skipped without losing its place: when it is back, the pointer reaches it on its next pass,
     so it gets no burst of catch-up calls. The paid fallback is not in the ring. Not thread-safe by itself:
-    WorkerLoad calls it under its lock."""
+    WorkerLoad calls it under its lock.
+
+    A config reload may change the members (a worker switched off or on, added or removed), see `set_workers`."""
 
     def __init__(self, workers: List[WorkerTarget]) -> None:
         self.names: List[str] = [w.name for w in workers]
@@ -344,6 +351,14 @@ class WorkerRotation:
                 self.pointer = (index + 1) % len(self.names)
                 return self.names[index]
         return None
+
+    def set_workers(self, names: List[str]) -> None:
+        """New members, in config order. The pointer stays on the worker whose turn was next; if that worker left
+        the ring, on the first one after it, in the old order, that is still a member. So nobody who stays is
+        skipped or served twice, and a worker that joins waits for the pointer to reach its place in config order."""
+        in_turn_order = [self.names[(self.pointer + step) % len(self.names)] for step in range(len(self.names))]
+        self.names = list(names)
+        self.pointer = next((self.names.index(name) for name in in_turn_order if name in self.names), 0)
 
 
 # Rotation mode: worker attempts per call, the ring's next worker plus one retry on the one after it.
@@ -374,6 +389,19 @@ def worker_error_text(body: str) -> str:
                     if isinstance(value, str) and value.strip():
                         return value.strip()
     return body.strip()
+
+
+def worker_switched_off(body: str) -> bool:
+    """Whether a worker's HTTP 503 body says its backend is switched off by its node's config (worker.py).
+
+    The node took the switch between this router's limits poll and its call (on a hybrid node: the reload came
+    while the call was on its way to the node's own backend). The worker is not at fault and the call has not
+    run: no cooldown, and the call picks another worker without spending an attempt."""
+    try:
+        data = json.loads(body)
+    except (ValueError, TypeError, RecursionError):
+        return False
+    return isinstance(data, dict) and data.get(SWITCHED_OFF_FIELD) is True
 
 
 def _iso_utc(ts: float) -> str:
@@ -528,9 +556,20 @@ class WorkerPoller:
         self._failing: Dict[str, Tuple[int, float, str]] = {}  # worker name -> (failed polls in a row, first at, reason)
         self.stop_event = threading.Event()
         self.thread: Optional[threading.Thread] = None
+        # Called at the start of every cycle (the app sets the config reload check): a worker switched off in
+        # config.yaml is not polled even when no request arrives.
+        self.before_cycle: Optional[Callable[[], None]] = None
+
+    def keep_only(self, hosts: List[str]) -> None:
+        """A config reload changed the workers: the record keeps only the ones still routed to."""
+        with self._lock:
+            self.total = len(hosts)
+            self._failing = {host: record for host, record in self._failing.items() if host in hosts}
 
     def run_cycle(self) -> None:
         """Poll every worker once and update the record. An exception leaves the record as it was."""
+        if self.before_cycle is not None:
+            self.before_cycle()
         statuses = self._fetch()
         now = self.clock()
         went_offline: List[Tuple[str, str]] = []
@@ -589,6 +628,18 @@ class WorkerPoller:
         }
 
 
+@dataclass(frozen=True)
+class RouterConfig:
+    """What a routing decision reads from config.yaml. A reload replaces the whole object, so a call that began on
+    one configuration ends on it."""
+    # The workers that are switched on, in config order: the ring's members.
+    workers: List[WorkerTarget]
+    default_model: str
+    # None = no paid API: none configured, or switched off (`fallback.enabled: false`).
+    fallback: Optional[FallbackConfig]
+    rotation: bool
+
+
 def create_router_blueprint(
     workers: List[WorkerTarget],
     default_model: str,
@@ -596,22 +647,39 @@ def create_router_blueprint(
     rotation: bool = False,
     alert_send: Optional[Callable[[str], None]] = None,
 ) -> Blueprint:
-    if not default_model or not isinstance(default_model, str) or not default_model.strip():
-        raise ValueError("default_model is required and must be a non-empty string")
-
-    clean_default_model = default_model.strip()
     bp = Blueprint("router", __name__, url_prefix="/router")
     load = WorkerLoad()
     bp.worker_load = load
     cooldown = RefusalCooldown()
     bp.refusal_cooldown = cooldown
-    alerts = RouterAlerts(send=alert_send)
+    alerts = RouterAlerts()
     bp.alerts = alerts
-    # None = rotation mode off: the ordinary selection (fewest in flight, then highest 5h quota).
-    ring = WorkerRotation(workers) if rotation else None
-    bp.rotation = ring
-    # /health tells from these whether any worker can take a call at all.
-    bp.worker_hosts = [w.name for w in workers]
+    # Lives as long as the process, whatever the mode: its pointer survives every change of its members.
+    ring = WorkerRotation(workers)
+
+    def apply_config(
+        workers: List[WorkerTarget],
+        default_model: str,
+        fallback_config: Optional[FallbackConfig] = None,
+        rotation: bool = False,
+        alert_send: Optional[Callable[[str], None]] = None,
+    ) -> None:
+        """Put a configuration in force for the next routing decision: at creation and on every reload of
+        config.yaml. What the router knows about a worker (cooldown, quota exhaustion, alerts) is keyed by its
+        name and is not touched: a worker switched off and on again is still out until its reset."""
+        if not default_model or not isinstance(default_model, str) or not default_model.strip():
+            raise ValueError("default_model is required and must be a non-empty string")
+        names = [w.name for w in workers]
+        load.set_ring(ring, names)
+        bp.live = RouterConfig(list(workers), default_model.strip(), fallback_config, rotation)
+        # None = rotation mode off: the ordinary selection (fewest in flight, then highest 5h quota).
+        bp.rotation = ring if rotation else None
+        # /health tells from these whether any worker can take a call at all.
+        bp.worker_hosts = names
+        bp.worker_poller.keep_only(names)
+        alerts.send = alert_send
+
+    bp.apply_config = apply_config
 
     def _try_fallback(
         prompt: str,
@@ -646,8 +714,11 @@ def create_router_blueprint(
 
             return jsonify(error_response), 502
 
-    def _fetch_all_worker_statuses() -> List[WorkerStatus]:
+    def _fetch_all_worker_statuses(workers: Optional[List[WorkerTarget]] = None) -> List[WorkerStatus]:
+        """Poll `workers`; the background poll passes none and gets the ones in force now."""
         statuses: List[WorkerStatus] = []
+        if workers is None:
+            workers = bp.live.workers
         if not workers:
             return statuses
 
@@ -660,16 +731,19 @@ def create_router_blueprint(
 
     # Not started here: the entrypoint starts it, so tests and tools that build the app make no network calls.
     bp.worker_poller = WorkerPoller(fetch=_fetch_all_worker_statuses, total=len(workers))
+    apply_config(workers, default_model, fallback_config, rotation, alert_send)
 
     @bp.route("/status", methods=["GET"])
     def router_status():
-        statuses = _fetch_all_worker_statuses()
+        live = bp.live
+        fallback_config = live.fallback
+        statuses = _fetch_all_worker_statuses(live.workers)
         online_count = sum(1 for s in statuses if s.is_online)
         return jsonify({
-            **({"mode": "rotation"} if ring is not None else {}),
-            "total_workers": len(workers),
+            **({"mode": "rotation"} if live.rotation else {}),
+            "total_workers": len(live.workers),
             "online_workers": online_count,
-            "default_model": clean_default_model,
+            "default_model": live.default_model,
             "fallback_configured": fallback_config is not None,
             "fallback_model": fallback_config.model if fallback_config else None,
             "fallback_reasoning_effort": fallback_config.reasoning_effort if fallback_config else None,
@@ -686,11 +760,15 @@ def create_router_blueprint(
         if not prompt or not isinstance(prompt, str) or not prompt.strip():
             return jsonify({"error": "Missing or empty 'prompt' field in JSON body"}), 400
 
+        # The configuration of this call, to its end: a reload of config.yaml counts from the next call.
+        live = bp.live
+        fallback_config = live.fallback
+
         req_model = body.get("model")
         if req_model and isinstance(req_model, str) and req_model.strip():
             model = req_model.strip()
         else:
-            model = clean_default_model
+            model = live.default_model
 
         # Ensure forwarded request body explicitly includes the resolved model
         body["model"] = model
@@ -717,7 +795,7 @@ def create_router_blueprint(
             timeout_val = 300
 
         # 1. Concurrently poll all workers for fresh limits
-        statuses = _fetch_all_worker_statuses()
+        statuses = _fetch_all_worker_statuses(live.workers)
 
         # 2. Filter and rank workers
         ranked = select_best_workers(statuses, quota_group)
@@ -758,25 +836,28 @@ def create_router_blueprint(
         #    never to another worker: an attempt may last the whole timeout, and a chain of them cost clients minutes.
         #    Rotation mode: the ring's next worker; after its refusal ONE retry on the worker after it (the
         #    refused one excluded), then the fallback. `ranked` is not empty here, so the first attempt always runs.
-        if ring is None:
-            worker_status, five_hour_rem = load.acquire(ranked)
-            flask_resp, refusal = _attempt(worker_status, five_hour_rem, body, model, quota_group,
-                                           timeout_val, schema_validator)
-            if flask_resp is not None:
-                return flask_resp
-        else:
-            refused: Tuple[str, ...] = ()
-            refusal = None
-            for _ in range(ROTATION_ATTEMPTS):
+        #    Either mode: a worker that answers "switched off by config" has left since it was polled; the call
+        #    picks again without it and the attempt is not spent.
+        attempts = ROTATION_ATTEMPTS if live.rotation else 1
+        refused: Tuple[str, ...] = ()
+        refusal = None
+        while attempts and ranked:
+            if live.rotation:
                 picked = load.acquire_rotated(ranked, ring, exclude=refused)
                 if picked is None:
                     break
-                worker_status, five_hour_rem = picked
-                flask_resp, refusal = _attempt(worker_status, five_hour_rem, body, model, quota_group,
-                                               timeout_val, schema_validator)
-                if flask_resp is not None:
-                    return flask_resp
-                refused += (worker_status.target.name,)
+            else:
+                picked = load.acquire(ranked)
+            worker_status, five_hour_rem = picked
+            flask_resp, refusal, switched_off = _attempt(worker_status, five_hour_rem, body, model, quota_group,
+                                                         timeout_val, schema_validator)
+            if flask_resp is not None:
+                return flask_resp
+            if switched_off:
+                ranked = [item for item in ranked if item[0] is not worker_status]
+                continue
+            attempts -= 1
+            refused += (worker_status.target.name,)
 
         if fallback_config:
             return _try_fallback(
@@ -808,7 +889,7 @@ def create_router_blueprint(
                 parts.append(f"{name}: offline")
             else:
                 parts.append(f"{name}: no {quota_group} quota left")
-        return "; ".join(parts) or "none configured"
+        return "; ".join(parts) or "none switched on"
 
     def _attempt(
         worker_status: WorkerStatus,
@@ -818,9 +899,11 @@ def create_router_blueprint(
         quota_group: str,
         timeout_val: int,
         schema_validator: Optional[Draft202012Validator],
-    ) -> Tuple[Optional[Response], Optional[str]]:
-        """One call to a worker already counted in flight: (the response to return, None) or (None, the refusal).
-        A refusal puts the worker into cooldown or out until its quota reset, as the refusal says."""
+    ) -> Tuple[Optional[Response], Optional[str], bool]:
+        """One call to a worker already counted in flight: (the response to return, None, False) or (None, the
+        refusal, whether the worker only said it is switched off by its node's config).
+        A refusal puts the worker into cooldown or out until its quota reset, as the refusal says; a switched-off
+        answer does neither."""
         target = worker_status.target
         own_model = target.backend in (BACKEND_CODEX, BACKEND_CLAUDE)
         routed_group = target.backend if own_model else quota_group
@@ -835,6 +918,7 @@ def create_router_blueprint(
         cooldown_reason: Optional[str] = None
         # (seconds until the account quota resets, whether the refusal named it) when the refusal says so.
         exhaustion: Optional[Tuple[int, bool]] = None
+        switched_off = False
         try:
             resp = requests.post(
                 chat_url,
@@ -845,7 +929,10 @@ def create_router_blueprint(
             )
 
             # A server error (500, 502, 503, 504) or quota exhaustion (429) is a refusal of the worker.
-            if resp.status_code >= 500 or resp.status_code == 429:
+            if resp.status_code == 503 and worker_switched_off(resp.text):
+                refusal = f"Worker {target.name} is switched off by its node's config"
+                switched_off = True
+            elif resp.status_code >= 500 or resp.status_code == 429:
                 refusal = (
                     f"Worker {target.name} returned HTTP {resp.status_code}: "
                     f"{resp.text[:150]}"
@@ -881,7 +968,7 @@ def create_router_blueprint(
                     flask_resp.headers["X-Routed-Worker"] = target.name
                     flask_resp.headers["X-Routed-Model-Group"] = routed_group
                     flask_resp.headers["X-Routed-5h-Remaining"] = f"{five_hour_rem:.4f}"
-                    return flask_resp, None
+                    return flask_resp, None, False
 
         except requests.exceptions.RequestException as e:
             refusal = f"Worker {target.name} network error: {e}"
@@ -892,6 +979,9 @@ def create_router_blueprint(
         finally:
             load.release(target.name)
 
+        if switched_off:
+            logger.info("%s: the call picks another worker", refusal)
+            return None, refusal, True
         logger.warning(refusal)
         if cooldown_reason is not None and exhaustion is not None:
             seconds, named = exhaustion
@@ -913,6 +1003,6 @@ def create_router_blueprint(
                 "Worker %s is in cooldown for %d s: %s",
                 target.name, REFUSAL_COOLDOWN_SECONDS, cooldown_reason
             )
-        return None, refusal
+        return None, refusal, False
 
     return bp

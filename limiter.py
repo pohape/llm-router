@@ -167,28 +167,32 @@ class LimitsTracker:
 
     def start(self) -> None:
         """Start the background refresh thread."""
-        if self._thread and self._thread.is_alive():
+        if self._thread and self._thread.is_alive() and not self._stop_event.is_set():
             return
+
+        # Each thread has its own stop event: a thread told to stop while it is in a fetch ends by itself, and a
+        # start that comes before it has ended (the backend switched off and on again) is not lost.
+        stop_event = self._stop_event = threading.Event()
 
         def _loop():
             # Run initial fetch immediately if no cached data exists
             if not self.get_limits():
                 self.fetch_current_limits()
 
-            while not self._stop_event.is_set():
+            while not stop_event.is_set():
                 # Wait for interval or stop event
-                if self._stop_event.wait(timeout=self.interval):
+                if stop_event.wait(timeout=self.interval):
                     break
                 self.fetch_current_limits()
 
-        self._stop_event.clear()
         self._thread = threading.Thread(target=_loop, name="LimitsTrackerThread", daemon=True)
         self._thread.start()
         logger.info("Limits tracking thread started (interval: %ds)", self.interval)
 
-    def stop(self) -> None:
-        """Signal the background thread to stop."""
+    def stop(self, wait: bool = True) -> None:
+        """Signal the background thread to stop. The cached limits stay. `wait=False` does not wait for the thread
+        (a config reload on the request path): it ends after the fetch it may be in."""
         self._stop_event.set()
-        if self._thread:
+        if self._thread and wait:
             self._thread.join(timeout=3)
         logger.info("Limits tracking thread stopped")

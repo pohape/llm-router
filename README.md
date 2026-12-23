@@ -55,6 +55,7 @@ It allows you to expose local `agy` non-interactive CLI runs over secure HTTPS a
 - **Reasoning Model Support**: Supports thinking/reasoning models (such as `o1`, `o3`, or custom reasoning models) with configurable `reasoning_effort` (`"low"`, `"medium"`, `"high"`), set in config only: a request's `effort` targets the agy model variant and is never carried over to the fallback model.
 - **Universal Response Format**: Fallback responses are normalized to match the `agy` worker schema (`response`, `status`, `conversation_id`, `duration_seconds`, `usage.input_tokens`, `usage.output_tokens`, `usage.thinking_tokens`) while preserving standard OpenAI keys (`prompt_tokens`, `completion_tokens`) for complete dual compatibility.
 - **Built-in CLI Validator**: Run `python3 check_config.py` to inspect syntax, credentials, and system environment with colored terminal output.
+- **Hot Switches**: Every component (the node's agy, Codex and Claude backends, each remote worker, the paid fallback) has an `enabled` key in `config.yaml`; the service re-reads the file when it changes and switches without a restart, calls in flight are not dropped (see "Switching components off and on").
 - **Production Ready**: Ships with an automated systemd installer and Caddy reverse proxy configurations.
 
 ---
@@ -128,15 +129,17 @@ port: 8741
 user: admin
 password: your-secure-password
 
-# Remote worker nodes (polled concurrently for quotas and load balancing)
+# Remote worker nodes (polled concurrently for quotas and load balancing); `enabled` switches one off and on
 workers:
   - host: llm1.example.com
     user: admin
     password: worker1-password
+    enabled: true
 
   - host: llm2.example.com
     user: admin
     password: worker2-password
+    enabled: true
 
 # Optional fallback provider (called when the picked worker refuses or no worker has quota)
 fallback:
@@ -158,9 +161,12 @@ fallback:
 | `port` | `int` | No | Local TCP port for Flask (default: `8741`). |
 | `user` | `string` | Yes | HTTP Basic Auth username for this node. |
 | `password` | `string` | Yes | HTTP Basic Auth password for this node. |
-| `workers` | `list` | Router | List of worker objects with `host`, `user`, and `password`. |
+| `workers` | `list` | Router | List of worker objects with `host`, `user`, `password` and `enabled`. |
+| `workers[].enabled` | `bool` | Yes | The worker's switch (see "Switching components off and on"). `false`: out of the ring, neither called nor polled. No default: an entry without it is a config error. |
+| `agy` | `object` | Worker | This node's agy backend. **Required** when `is_worker: true`. |
+| `agy.enabled` | `bool` | Yes* | The switch of the node's agy backend (`/limits`, `/chat`; worker `local` of a hybrid node). `false`: the endpoints answer HTTP 503, no `agy` process is started and the `agy` binary is not required (*if the `agy` block is present). |
 | `fallback` | `object` | No | Optional external API fallback configuration. |
-| `fallback.enabled` | `bool` | Yes* | Enables or disables API fallback (*if `fallback` block present). |
+| `fallback.enabled` | `bool` | Yes* | The switch of the paid API (*if `fallback` block present). `false` is "no paid API at all": a call no worker can take fails as on a router without a `fallback` block. |
 | `fallback.api_key` | `string` | Yes* | API key for OpenAI or any compatible provider. |
 | `fallback.base_url` | `string` | No | Base API URL (default: `https://api.openai.com/v1`). |
 | `fallback.model` | `string` | No | Fallback model name (default: `gpt-4o-mini`). |
@@ -169,14 +175,14 @@ fallback:
 | `fallback.max_tokens` | `int` | No | Maximum completion tokens. If omitted, uses model default. |
 | `workers[].backend` | `string` | No | `agy` (default), `codex` or `claude`: which backend of that node the entry routes to (see "Codex backend", "Claude backend"). |
 | `codex` | `object` | No | This node's Codex backend (worker side; see "Codex backend"). |
-| `codex.enabled` | `bool` | Yes* | Enables the Codex backend (*if the `codex` block is present). |
+| `codex.enabled` | `bool` | Yes* | The switch of the Codex backend (*if the `codex` block is present). `false`: `/codex/*` answers HTTP 503, no `codex` process is started. |
 | `codex.model` | `string` | Yes* | Codex model, e.g. `gpt-6-luna`. No default. |
 | `codex.reasoning_effort` | `string` | Yes* | `low`, `medium`, `high` or `xhigh`. No default. |
 | `codex.timeout` | `int` | Yes* | Seconds, 1–3600: upper bound of one `codex exec` run; the request's `timeout` may cut it shorter. |
 | `rotation` | `object` | No | Router side; off when absent (see "Rotation mode"). |
 | `rotation.enabled` | `bool` | Yes* | Turns rotation mode on: one ring over all workers (*if the `rotation` block is present). |
 | `claude` | `object` | No | This node's Claude backend (worker side; see "Claude backend"). |
-| `claude.enabled` | `bool` | Yes* | Enables the Claude backend (*if the `claude` block is present). |
+| `claude.enabled` | `bool` | Yes* | The switch of the Claude backend (*if the `claude` block is present). `false`: `/claude/*` answers HTTP 503, no `claude` process is started. |
 | `claude.model` | `string` | Yes* | Passed to `--model` as is, e.g. `claude-haiku-5-5`. No default. |
 | `claude.effort` | `string` | Yes* | `low`, `medium`, `high`, `xhigh` or `max`, passed to `--effort`. No default. |
 | `claude.timeout` | `int` | Yes* | Seconds, 1–3600: upper bound of one `claude -p` run; the request's `timeout` may cut it shorter. |
@@ -201,9 +207,21 @@ Response:
 {
   "status": "ok",
   "is_worker": true,
-  "is_router": false
+  "is_router": false,
+  "components": [
+    {"name": "local", "enabled": true},
+    {"name": "local-codex", "enabled": false, "state": "off by config"}
+  ]
 }
 ```
+Every instance lists its components and their switches as in force now (see "Switching components off and on"):
+
+| key | meaning |
+|---|---|
+| `components` | every configured component in config order: the node's own backends (`local` = agy, `local-codex`, `local-claude`; the last two only with their block in the config), on a router each `workers` entry by its worker name and `fallback` (with a `fallback` block). `enabled` is the switch; a switched-off one also carries `"state": "off by config"` |
+| `config_rejected` | present (and `true`) only while `config.yaml` on disk is not valid: the switches shown are those of the last valid file, the reason is one ERROR line in the log |
+| `restart_pending` | present only when the file changes keys that need a restart: their names |
+
 A router instance is the single source of truth about its workers and adds:
 
 | key | meaning |
@@ -211,18 +229,26 @@ A router instance is the single source of truth about its workers and adds:
 | `workers_in_cooldown` | workers left out of selection after a refusal (see "Refusal cooldown" below): `host`, `since`, `until`, `reason` (HTTP code plus up to 200 characters of the worker's error text) |
 | `workers_exhausted` | workers whose account quota is used up (the refusal says `Individual quota reached` or `RESOURCE_EXHAUSTED`), left out of selection until the reset the refusal names (see "Quota exhaustion" below): `host`, `since`, `until`, `reason` as in `workers_in_cooldown`. Not a reason for `degraded`: nothing can be done but wait |
 | `workers_offline` | workers whose `/limits` poll failed 3 times in a row (see "Background worker poll" below): `host`, `since` (the first failed poll of the streak), `reason` (HTTP code or network error, up to 200 characters) |
-| `workers_total` | number of configured workers, the node's own worker (`local`) in hybrid mode included |
+| `workers_total` | number of workers that are switched on, the node's own ones (`local`, `local-codex`, `local-claude`) in hybrid mode included |
 | `last_poll` | end of the last completed background poll cycle, `null` before the first one |
-| `fallback_only` | `true` when no worker can take a call: every configured worker is exhausted, in cooldown or offline, so every call goes to the fallback (HTTP 503 without one) |
+| `fallback_only` | `true` when no worker can take a call: every switched-on worker is exhausted, in cooldown or offline (or all are switched off), so every call goes to the fallback (HTTP 503 without one) |
 | `poller_stale` | present (and `true`) only when no poll cycle has completed for more than 5 minutes |
 | `mode` | present only in rotation mode: `"rotation"` (see "Rotation mode") |
 
-`status` is `degraded` when `workers_in_cooldown` or `workers_offline` is not empty, `poller_stale` is set or `fallback_only` is `true`; `workers_exhausted` alone keeps it `ok`. The HTTP code stays 200. Times are UTC. Nothing from the config but worker host names is shown.
+`status` is `degraded` when `workers_in_cooldown` or `workers_offline` is not empty, `poller_stale` is set or `fallback_only` is `true`; `workers_exhausted` alone keeps it `ok`. A worker that is switched off is in none of the three lists (its cooldown or exhaustion record is kept and shown again when it is switched on). The HTTP code stays 200. Times are UTC. Nothing from the config but worker host names is shown.
 ```json
 {
   "status": "degraded",
   "is_worker": false,
   "is_router": true,
+  "components": [
+    {"name": "llm1.example.com", "enabled": true},
+    {"name": "llm2.example.com", "enabled": true},
+    {"name": "llm3.example.com", "enabled": true},
+    {"name": "llm4.example.com", "enabled": true},
+    {"name": "llm5.example.com", "enabled": false, "state": "off by config"},
+    {"name": "fallback", "enabled": true}
+  ],
   "workers_in_cooldown": [
     {
       "host": "llm2.example.com",
@@ -251,7 +277,7 @@ A router instance is the single source of truth about its workers and adds:
   "fallback_only": false
 }
 ```
-A worker-only instance returns just the three base keys.
+A worker-only instance returns just the three base keys and `components`.
 
 ---
 
@@ -466,7 +492,8 @@ When a request arrives at `/router/chat`:
 ## Codex backend (ChatGPT subscription)
 
 A worker node can offer a second backend next to agy: the Codex CLI (`codex exec`) logged in with a ChatGPT
-subscription. It is enabled by the node's own `codex` section and mounted under `/codex`:
+subscription. It is enabled by the node's own `codex` section (`codex.enabled`, switched without a restart; without
+the section or while it is off the endpoints answer HTTP 503) and mounted under `/codex`:
 
 | endpoint | same contract as |
 |---|---|
@@ -556,7 +583,8 @@ of the router's runs; the remaining cost is that the router's calls spend the sa
 ## Claude backend (claude.ai subscription)
 
 A worker node can offer a third backend next to agy and Codex: the Claude Code CLI (`claude -p`) logged in with a
-claude.ai subscription (OAuth). It is enabled by the node's own `claude` section and mounted under `/claude`:
+claude.ai subscription (OAuth). It is enabled by the node's own `claude` section (`claude.enabled`, switched without
+a restart; without the section or while it is off the endpoints answer HTTP 503) and mounted under `/claude`:
 
 | endpoint | same contract as |
 |---|---|
@@ -641,8 +669,11 @@ run sent on stale numbers is refused once with HTTP 429, which keeps the worker 
 rotation:
   enabled: true
 ```
-- The ring holds every configured worker of every backend (agy, Claude, Codex) in config order; on a hybrid node
-  its own targets come first: `local`, `local-codex`, `local-claude`, then the `workers` list.
+- The ring holds every worker that is switched on, of every backend (agy, Claude, Codex), in config order; on a
+  hybrid node its own targets come first: `local`, `local-codex`, `local-claude`, then the `workers` list. A
+  worker switched off or on in `config.yaml` leaves or joins the ring without a restart; what the pointer does
+  then is in "Switching components off and on". `rotation.enabled` itself is applied hot too, and the pointer
+  is kept while the mode is off.
 - A call takes the first worker, starting at the ring's pointer, that can take it: online, quota left (the
   ordinary rule), not in refusal cooldown, not out until a quota reset. The pointer moves just past it. A worker
   that cannot take the call is skipped and keeps its place: when it is back the pointer reaches it on its next
@@ -668,9 +699,101 @@ bounds the load. A config that still carries `interleave`, `priority` or a `max_
 
 ---
 
+## Switching components off and on (no restart)
+
+Every component of the router has the same switch, the boolean key `enabled`, and `config.yaml` is the only
+place it lives in:
+
+| component | name in `/health` and the log | switch |
+|---|---|---|
+| this node's agy backend | `local` | `agy.enabled` |
+| this node's Codex backend | `local-codex` | `codex.enabled` |
+| this node's Claude backend | `local-claude` | `claude.enabled` |
+| a remote worker | its worker name (`llm1.example.com`, `codex@llm1.example.com`, `claude@...`) | `enabled` of its `workers` entry |
+| the paid API | `fallback` | `fallback.enabled` |
+
+`agy.enabled` (on a worker) and the `enabled` of every `workers` entry are required: a file without one is a
+config error, nothing is assumed. `codex`, `claude` and `fallback` are optional blocks, each with its `enabled`.
+
+**To switch a component, edit the key and save the file. The service is not restarted.** It looks at the file
+(one `stat` call) at most once a second, on the request path and before every background poll cycle of the
+router; there is no extra endpoint and no second place where a switch is stored. A new version of the file is
+read and validated exactly as `check_config.py` validates it:
+
+- **valid**: it is in force for the next routing decision. Calls in flight end where they are, on the
+  configuration they began with (a call being answered by a worker that is switched off meanwhile returns its
+  answer; its retry and its fallback are those of the configuration it began with). The log gets one line per
+  changed component, whatever the traffic: `Component local-codex switched off by config` / `switched on by
+  config` (`added by config` / `removed by config` for an entry or block that appears or disappears), and one
+  line naming the changed keys (names only, never values).
+- **not valid** (YAML error, a failed check, a deleted file): the configuration in force stays as it was, and
+  the log gets ONE line `ERROR ... config.yaml changed but is not valid, the configuration in force stays as it
+  was: <reason>`. That version of the file is not read again; the next line comes with the next change of the
+  file. `/health` carries `"config_rejected": true` until a valid file is saved.
+
+```bash
+venv/bin/python check_config.py     # before saving a larger edit: the same validation the reload runs
+curl -s localhost:8741/health       # every component with its switch, as in force now
+```
+
+**What is applied hot and what needs a restart.**
+
+| keys | on a change of `config.yaml` |
+|---|---|
+| every `enabled` (`agy`, `codex`, `claude`, each `workers` entry, `fallback`, `rotation`) | hot |
+| `codex.model`, `codex.reasoning_effort`, `codex.timeout`; `claude.model`, `claude.effort`, `claude.timeout` | hot: the next run of the backend |
+| every `fallback.*` key | hot: the next call that goes to the paid API |
+| the `workers` list: an entry added, removed, reordered, its `host`, `user`, `password`, `backend` | hot |
+| `default_model`, `telegram_bot_token`, `telegram_chat_id`; a `codex`, `claude` or `fallback` block added or removed | hot |
+| `is_worker`, `is_router`, `port`, `user`, `password` | **restart**. The value read at startup stays in force and the log gets `WARNING ... config.yaml: 'port' changed, takes effect after restart; the value read at startup stays in force` at every reload of a file that differs in that key from the running process; `/health` lists the keys in `restart_pending`. Everything else of the same edit is applied hot. A file that is valid only together with such a change (a router turned into a worker-only node with the router's keys removed) is refused as a whole until the restart, with one ERROR line saying so |
+
+**A switched-off component:**
+
+- a worker (the node's own backend or a `workers` entry) is not in the rotation ring, takes no call and is not
+  polled, neither by a request nor by the background poll; `/health` counts it in none of `workers_total`,
+  `workers_offline`, `workers_in_cooldown`, `workers_exhausted`;
+- the endpoints of a node's own switched-off backend (`/limits`, `/chat`; `/codex/*`; `/claude/*`) answer HTTP
+  503 `The <backend> backend is switched off by config (<backend>.enabled)`. Its limits thread is stopped, so no
+  process of that CLI is started at all, and for a switched-off backend its binary is not required. All three
+  sets of endpoints are mounted on every worker node, whatever the config says, so a `codex` or `claude` block
+  added later comes up without a restart;
+- `fallback.enabled: false` is "no paid API at all": a call that no worker can take fails with the errors of a
+  router without a `fallback` block, HTTP 503 `No available workers with sufficient quota`, or HTTP 502 with the
+  worker's refusal after the refusals;
+- with every worker switched off the router has `fallback_only: true` (`degraded`): calls go to the paid API, or
+  fail with HTTP 503 when it is off too.
+
+**What a switch does not lose.** Everything known about a worker's quota is kept across switching it off and
+on: the router's records (out until the reset at ..., a refusal cooldown, the alert latches) are keyed by the
+worker's name and are not touched by a reload, so a worker that was out until 14:00 is still out until 14:00
+after it is switched on again; a node's limits (`data/limits.json`, `data/codex_limits.json`,
+`data/claude_limits.json` and the tracker in memory) stay as last read and the limits thread starts again at the
+switch-on (agy: the first new read comes within 60 seconds).
+
+**The rotation pointer** when the ring's members change: the pointer stays on the worker whose turn was next;
+if that worker left the ring, the turn goes to the first worker after it, in the old order, that is still a
+member. A worker that joins takes its place in config order and gets its call when the pointer reaches that
+place. So no worker that stays is skipped or served twice, and a worker switched on gets no catch-up calls.
+Example with the ring `local, local-codex, local-claude, w1, w2` after the calls `local, local-codex`:
+`local-codex` is switched off, the next calls are `local-claude, w1, w2, local, local-claude, ...`.
+
+A router keeps routing to a remote worker until that worker's own `workers` entry is switched off on the router.
+When a remote NODE switches a backend off in its own config, the router sees `/limits` answer HTTP 503 and
+treats the worker as offline (skipped; listed in `workers_offline` after three polls), like a node that is down.
+
+**A call on its way to a backend at the moment of its switch-off.** The HTTP 503 of a switched-off backend
+carries `"switched_off": true`. A router that gets it from `/chat` (the node took the switch after the router
+polled it; on a hybrid node, the reload came while the call was on its way to the node's own backend) does not
+count it as a refusal: the worker gets no cooldown, the call picks another worker at once and the attempt is not
+spent (rotation mode keeps both of its attempts, the ordinary selection its one). Only when no other worker can
+take the call does it go on to the fallback, or fail with HTTP 502. A call that the backend has begun to run
+before the switch runs to its end.
+
+---
+
 ## Testing
 
-Run the comprehensive test suite (248 standard library unittest tests covering the Codex and Claude backends, rotation mode, Telegram alerts, YAML configuration parsing, quota tracking, worker ranking, refusal handling, fallback mocking, and Unicode safety):
+Run the comprehensive test suite (295 standard library unittest tests covering the hot switches and the config reload, the Codex and Claude backends, rotation mode, Telegram alerts, YAML configuration parsing, quota tracking, worker ranking, refusal handling, fallback mocking, and Unicode safety):
 
 ```bash
 venv/bin/python test_all.py -v
@@ -685,14 +808,25 @@ venv/bin/python check_config.py
 
 ## Updating
 
-To pull the latest updates and restart the service:
+To pull the latest updates and restart the service (new CODE needs the restart; a change of `config.yaml`
+does not, see "Switching components off and on"):
 
 ```bash
 cd ~/GitHub/llm-router
 git pull
 venv/bin/pip install -r requirements.txt
+venv/bin/python check_config.py     # must end with "Configuration is VALID" before the restart
 sudo systemctl restart llm-router
 ```
+
+Since the version with hot switches two keys are required and a `config.yaml` written before it does not load
+without them (`check_config.py` names each missing one): on every node with `is_worker: true`
+```yaml
+agy:
+  enabled: true
+```
+and `enabled: true` in every entry of `workers` on a router. Both may be added before the update: the older
+version ignores them.
 
 ---
 

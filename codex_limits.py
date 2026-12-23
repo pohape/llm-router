@@ -212,20 +212,26 @@ class CodexLimitsTracker:
         return groups.get("codex") if isinstance(groups, dict) else None
 
     def start(self) -> None:
-        if self._thread and self._thread.is_alive():
+        if self._thread and self._thread.is_alive() and not self._stop_event.is_set():
             return
+
+        # Each thread has its own stop event, as in LimitsTracker.start: a start that comes before a stopped
+        # thread has ended (the backend switched off and on again) is not lost.
+        stop_event = self._stop_event = threading.Event()
 
         def _loop():
             self.fetch_current_limits()
-            while not self._stop_event.wait(timeout=self.interval):
+            while not stop_event.wait(timeout=self.interval):
                 self.fetch_current_limits()
 
-        self._stop_event.clear()
         self._thread = threading.Thread(target=_loop, name="CodexLimitsTrackerThread", daemon=True)
         self._thread.start()
         logger.info("Codex limits tracking thread started (interval: %ds)", self.interval)
 
-    def stop(self) -> None:
+    def stop(self, wait: bool = True) -> None:
+        """Stop the thread; the cached limits stay. `wait=False` does not wait for it (a config reload on the
+        request path): it ends after the read it may be in."""
         self._stop_event.set()
-        if self._thread:
+        if self._thread and wait:
             self._thread.join(timeout=3)
+        logger.info("Codex limits tracking thread stopped")

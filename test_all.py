@@ -76,7 +76,7 @@ class TestConfig(unittest.TestCase):
             "port": 8741,
             "user": "admin",
             "password": "changeme",
-            "workers": [{"host": "w1.example.com", "user": "u", "password": "p"}]
+            "workers": [{"host": "w1.example.com", "user": "u", "password": "p", "enabled": True}]
         }
         results = validate_config_data(data)
         errors = [msg for lvl, msg in results if lvl == "ERROR"]
@@ -105,6 +105,7 @@ workers:
   - host: w1.example.com
     user: u
     password: p
+    enabled: true
 fallback:
   enabled: true
   api_key: sk-proj-1234567890
@@ -188,11 +189,14 @@ password: selfpass
     def test_hybrid_adds_local_target(self):
         cfg = self._load("""
 is_worker: true
+agy:
+  enabled: true
 is_router: true
 workers:
   - host: w1.example.com
     user: u
     password: p
+    enabled: true
 """)
         self.assertEqual([w.clean_host for w in cfg.workers], ["local", "w1.example.com"])
         local = cfg.workers[0]
@@ -201,7 +205,7 @@ workers:
         self.assertEqual(cfg.workers[1].base_url, "https://w1.example.com")
 
     def test_hybrid_without_workers_routes_to_local_only(self):
-        cfg = self._load("is_worker: true\nis_router: true\n")
+        cfg = self._load("is_worker: true\nis_router: true\nagy:\n  enabled: true\n")
         self.assertEqual([w.clean_host for w in cfg.workers], ["local"])
 
     def test_router_only_has_no_local_target(self):
@@ -212,6 +216,7 @@ workers:
   - host: w1.example.com
     user: u
     password: p
+    enabled: true
 """)
         self.assertEqual([w.clean_host for w in cfg.workers], ["w1.example.com"])
 
@@ -224,28 +229,33 @@ workers:
     def test_explicit_loopback_worker_is_not_doubled(self):
         cfg = self._load("""
 is_worker: true
+agy:
+  enabled: true
 is_router: true
 workers:
   - host: 127.0.0.1
     user: u
     password: p
+    enabled: true
   - host: http://localhost:8799/
     user: u
     password: p
+    enabled: true
   - host: 127.0.0.1:9000
     user: u
     password: p
+    enabled: true
 """)
         self.assertEqual([w.clean_host for w in cfg.workers], ["local", "127.0.0.1:9000"])
-        data = {"is_worker": True, "is_router": True, "default_model": "m", "port": 8799,
+        data = {"is_worker": True, "is_router": True, "default_model": "m", "port": 8799, "agy": {"enabled": True},
                 "user": "u", "password": "p",
-                "workers": [{"host": "127.0.0.1", "user": "u", "password": "p"}]}
+                "workers": [{"host": "127.0.0.1", "user": "u", "password": "p", "enabled": True}]}
         with patch("config.resolve_agy_binary", return_value="/usr/bin/agy"):
             warns = [msg for lvl, msg in validate_config_data(data) if lvl == "WARN"]
         self.assertTrue(any("this node itself" in w for w in warns))
 
     def test_router_proxies_to_local_target_with_own_credentials(self):
-        cfg = self._load("is_worker: true\nis_router: true\n")
+        cfg = self._load("is_worker: true\nis_router: true\nagy:\n  enabled: true\n")
         app = Flask(__name__)
         app.register_blueprint(create_router_blueprint(cfg.workers, default_model=cfg.default_model))
         local = cfg.workers[0]
@@ -513,7 +523,7 @@ class TestFallbackConfig(unittest.TestCase):
             "is_worker": False, "is_router": True, "port": 8741,
             "user": "u", "password": "p",
             "default_model": "Gemini 4 Hydrogen (High)",
-            "workers": [{"host": "w.example.com", "user": "u", "password": "p"}],
+            "workers": [{"host": "w.example.com", "user": "u", "password": "p", "enabled": True}],
             "fallback": {
                 "enabled": True,
                 "api_key": "sk-proj-realkey123456789",
@@ -532,7 +542,7 @@ class TestFallbackConfig(unittest.TestCase):
 
     def test_fallback_config_disabled(self):
         data = {
-            "is_worker": True, "is_router": False, "port": 8741,
+            "is_worker": True, "is_router": False, "port": 8741, "agy": {"enabled": True},
             "user": "u", "password": "p",
             "fallback": {"enabled": False, "api_key": "sk-unused"}
         }
@@ -544,7 +554,7 @@ class TestFallbackConfig(unittest.TestCase):
 
     def test_fallback_config_missing_section(self):
         data = {
-            "is_worker": True, "is_router": False, "port": 8741,
+            "is_worker": True, "is_router": False, "port": 8741, "agy": {"enabled": True},
             "user": "u", "password": "p"
         }
         results = validate_config_data(data)
@@ -555,7 +565,7 @@ class TestFallbackConfig(unittest.TestCase):
 
     def test_fallback_config_enabled_no_key(self):
         data = {
-            "is_worker": True, "is_router": False, "port": 8741,
+            "is_worker": True, "is_router": False, "port": 8741, "agy": {"enabled": True},
             "user": "u", "password": "p",
             "fallback": {"enabled": True, "api_key": ""}
         }
@@ -565,7 +575,7 @@ class TestFallbackConfig(unittest.TestCase):
 
     def test_fallback_config_placeholder_key(self):
         data = {
-            "is_worker": True, "is_router": False, "port": 8741,
+            "is_worker": True, "is_router": False, "port": 8741, "agy": {"enabled": True},
             "user": "u", "password": "p",
             "fallback": {"enabled": True, "api_key": "sk-your-api-key-here"}
         }
@@ -595,7 +605,7 @@ class TestFallbackConfig(unittest.TestCase):
                 "is_worker": False, "is_router": True, "port": 8741,
                 "user": "u", "password": "p",
                 "default_model": "Gemini 4 Hydrogen (High)",
-                "workers": [{"host": "w.example.com", "user": "u", "password": "p"}],
+                "workers": [{"host": "w.example.com", "user": "u", "password": "p", "enabled": True}],
                 "fallback": {"enabled": True, "api_key": "sk-real-1234", "reasoning_effort": eff}
             }
             results = validate_config_data(data)
@@ -607,7 +617,7 @@ class TestFallbackConfig(unittest.TestCase):
             "is_worker": False, "is_router": True, "port": 8741,
             "user": "u", "password": "p",
             "default_model": "Gemini 4 Hydrogen (High)",
-            "workers": [{"host": "w.example.com", "user": "u", "password": "p"}],
+            "workers": [{"host": "w.example.com", "user": "u", "password": "p", "enabled": True}],
             "fallback": {"enabled": True, "api_key": "sk-real-1234", "reasoning_effort": "extreme"}
         }
         results = validate_config_data(data)
@@ -1838,7 +1848,7 @@ class TestRefusalCooldown(_RefusalHarness, unittest.TestCase):
         with patch("app.resolve_agy_binary", return_value="/usr/bin/agy"), patch("app.LimitsTracker"):
             app = create_app(cfg)
         self.assertEqual(app.test_client().get("/health").get_json(),
-                         {"status": "ok", "is_worker": True, "is_router": False})
+                         {"status": "ok", "is_worker": True, "is_router": False, "components": []})
 
 
 class TestQuotaExhaustedRefusal(_RefusalHarness, unittest.TestCase):
@@ -2133,7 +2143,7 @@ class TestModelNotRecognizedParsing(unittest.TestCase):
 class TestTelegramConfig(unittest.TestCase):
     BASE = {"is_worker": False, "is_router": True, "port": 8741, "user": "u", "password": "p",
             "default_model": "gemini-4-hydrogen-medium",
-            "workers": [{"host": "w1.example.com", "user": "u", "password": "p"}]}
+            "workers": [{"host": "w1.example.com", "user": "u", "password": "p", "enabled": True}]}
     TOKEN = "123456789:" + "A" * 35
 
     def _results(self, **extra):
@@ -2239,7 +2249,7 @@ class TestWorkerPoller(unittest.TestCase):
     def test_health_after_a_clean_cycle(self):
         self._cycle()
         self.assertEqual(self._health(), {
-            "status": "ok", "is_worker": False, "is_router": True,
+            "status": "ok", "is_worker": False, "is_router": True, "components": [],
             "workers_in_cooldown": [], "workers_offline": [], "workers_total": 2,
             "last_poll": "2027-01-15T08:01:00Z", "workers_exhausted": [], "fallback_only": False,
         })
@@ -2379,7 +2389,8 @@ class TestWorkerPoller(unittest.TestCase):
         for is_router, expected in ((True, 1), (False, 0)):
             cfg = AppConfig(is_worker=not is_router, is_router=is_router, port=8799, user="a", password="b",
                             default_model="Gemini 4 Hydrogen (High)", workers=[self.w1] if is_router else [])
-            with patch("app.load_config", return_value=cfg), patch("app.resolve_agy_binary", return_value="/usr/bin/agy"), \
+            with patch("app.ConfigReloader", return_value=MagicMock(config=cfg, rejected=False, restart_pending=[])), \
+                    patch("app.resolve_agy_binary", return_value="/usr/bin/agy"), \
                     patch("app.LimitsTracker"), patch("app.signal.signal"), patch("flask.Flask.run"), \
                     patch("router.WorkerPoller.start") as start:
                 app_module.main()
@@ -2621,7 +2632,7 @@ class TestCodexQuotaParsing(unittest.TestCase):
 
 class TestCodexConfig(unittest.TestCase):
     BASE = {"is_worker": True, "is_router": True, "default_model": "Gemini 4 Hydrogen (High)", "port": 8799,
-            "user": "selfuser", "password": "selfpass"}
+            "user": "selfuser", "password": "selfpass", "agy": {"enabled": True}}
     CODEX = {"enabled": True, "model": "gpt-6-luna", "reasoning_effort": "high", "timeout": 600}
 
     def _validate(self, **extra):
@@ -2660,7 +2671,7 @@ class TestCodexConfig(unittest.TestCase):
             self.assertTrue(self._errors(codex=dict(self.CODEX, **{key: bad})), (key, bad))
 
     def test_codex_needs_worker_mode_and_binary(self):
-        data = dict(self.BASE, is_worker=False, workers=[{"host": "w1.example.com", "user": "u", "password": "p"}],
+        data = dict(self.BASE, is_worker=False, workers=[{"host": "w1.example.com", "user": "u", "password": "p", "enabled": True}],
                     codex=self.CODEX)
         with patch("config.resolve_codex_binary", return_value=None):
             errors = [m for lvl, m in validate_config_data(data) if lvl == "ERROR"]
@@ -2668,14 +2679,14 @@ class TestCodexConfig(unittest.TestCase):
         self.assertTrue(any("codex CLI was not found" in e for e in errors))
 
     def test_worker_backend_validated(self):
-        w = {"host": "w1.example.com", "user": "u", "password": "p"}
+        w = {"host": "w1.example.com", "user": "u", "password": "p", "enabled": True}
         self.assertTrue(self._errors(workers=[dict(w, backend="llama")]))
         self.assertEqual(self._errors(workers=[dict(w, backend="codex")]), [])
 
     def test_hybrid_with_codex_offers_local_and_local_codex(self):
         cfg = self._load(dict(self.BASE, codex=self.CODEX,
-                              workers=[{"host": "w1.example.com", "user": "u", "password": "p"},
-                                       {"host": "w1.example.com", "user": "u", "password": "p", "backend": "codex"}]))
+                              workers=[{"host": "w1.example.com", "user": "u", "password": "p", "enabled": True},
+                                       {"host": "w1.example.com", "user": "u", "password": "p", "backend": "codex", "enabled": True}]))
         self.assertEqual([w.name for w in cfg.workers], ["local", "local-codex", "w1.example.com", "codex@w1.example.com"])
         local_codex = cfg.workers[1]
         self.assertEqual(local_codex.chat_url, "http://127.0.0.1:8799/codex/chat")
@@ -3181,7 +3192,7 @@ class TestClaudeConfig(unittest.TestCase):
             self.assertEqual(self._errors(claude=dict(self.CLAUDE, effort=effort)), [], effort)
 
     def test_claude_needs_worker_mode_and_binary(self):
-        data = dict(self.BASE, is_worker=False, workers=[{"host": "w1.example.com", "user": "u", "password": "p"}],
+        data = dict(self.BASE, is_worker=False, workers=[{"host": "w1.example.com", "user": "u", "password": "p", "enabled": True}],
                     claude=self.CLAUDE)
         with patch("config.resolve_claude_binary", return_value=None):
             errors = [m for lvl, m in validate_config_data(data) if lvl == "ERROR"]
@@ -3195,9 +3206,9 @@ class TestClaudeConfig(unittest.TestCase):
 
     def test_hybrid_with_claude_offers_local_claude(self):
         cfg = self._load(dict(self.BASE, codex=TestCodexConfig.CODEX, claude=self.CLAUDE,
-                              workers=[{"host": "w1.example.com", "user": "u", "password": "p"},
+                              workers=[{"host": "w1.example.com", "user": "u", "password": "p", "enabled": True},
                                        {"host": "w1.example.com", "user": "u", "password": "p",
-                                        "backend": "claude"}]))
+                                        "backend": "claude", "enabled": True}]))
         self.assertEqual([w.name for w in cfg.workers],
                          ["local", "local-codex", "local-claude", "w1.example.com", "claude@w1.example.com"])
         local_claude = cfg.workers[2]
@@ -3211,7 +3222,7 @@ class TestClaudeConfig(unittest.TestCase):
         self.assertFalse(cfg.rotation)
 
     def test_claude_worker_is_allowed_in_both_modes(self):
-        w = {"host": "w1.example.com", "user": "u", "password": "p"}
+        w = {"host": "w1.example.com", "user": "u", "password": "p", "enabled": True}
         for mode in ({}, {"rotation": {"enabled": True}}):
             self.assertEqual(self._errors(claude=self.CLAUDE, **mode), [])
             self.assertEqual(self._errors(workers=[dict(w, backend="claude")], **mode), [])
@@ -3587,7 +3598,7 @@ class TestRotationConcurrency(_RotationHarness, unittest.TestCase):
 
 class TestRotationConfig(unittest.TestCase):
     BASE = TestCodexConfig.BASE
-    WORKER = {"host": "w1.example.com", "user": "u", "password": "p"}
+    WORKER = {"host": "w1.example.com", "user": "u", "password": "p", "enabled": True}
     REMOVED = "removed in favour of 'rotation'"
 
     def _validate(self, **extra):
@@ -3683,6 +3694,822 @@ class TestRotationConfig(unittest.TestCase):
         cfg = self._load(dict(self.BASE, codex=TestCodexConfig.CODEX, rotation={"enabled": True}))
         self.assertEqual([w.name for w in cfg.workers], ["local", "local-codex"])
         self.assertTrue(cfg.rotation)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Hot switches: every component is switched off and on in config.yaml without a restart
+# ---------------------------------------------------------------------------------------------------------------
+
+from collections import Counter  # noqa: E402
+
+
+class TestSwitchConfig(unittest.TestCase):
+    """The uniform `enabled` key: required for the node's agy backend and for every `workers` entry."""
+
+    BASE = TestCodexConfig.BASE
+    WORKER = {"host": "w1.example.com", "user": "u", "password": "p", "enabled": True}
+
+    def _errors(self, binary="/usr/bin/agy", **extra):
+        with patch("config.resolve_agy_binary", return_value=binary), \
+                patch("config.resolve_codex_binary", return_value="/usr/bin/codex"), \
+                patch("config.resolve_claude_binary", return_value="/usr/bin/claude"):
+            return [m for lvl, m in validate_config_data(dict(self.BASE, **extra)) if lvl == "ERROR"]
+
+    def _build(self, **extra):
+        from config import build_config
+        with patch("config.resolve_agy_binary", return_value="/usr/bin/agy"), \
+                patch("config.resolve_codex_binary", return_value="/usr/bin/codex"), \
+                patch("config.resolve_claude_binary", return_value="/usr/bin/claude"):
+            return build_config(dict(self.BASE, **extra))
+
+    def test_worker_entry_without_enabled_is_an_error(self):
+        entry = {k: v for k, v in self.WORKER.items() if k != "enabled"}
+        errors = self._errors(workers=[self.WORKER, entry, dict(entry, enabled="maybe")])
+        self.assertEqual(len(errors), 2, errors)
+        self.assertIn("Worker #2 'enabled' is required", errors[0])
+        self.assertIn("Worker #3 'enabled' is required", errors[1])
+        with patch("config.resolve_agy_binary", return_value="/usr/bin/agy"):
+            results = validate_config_data(dict(self.BASE, workers=[self.WORKER, dict(self.WORKER, enabled=False)]))
+        self.assertIn(("OK", "Worker #2 is switched off (enabled: false)."), results)
+        self.assertEqual([m for lvl, m in results if lvl == "ERROR"], [])
+
+    def test_worker_node_without_agy_section_is_an_error(self):
+        base = {k: v for k, v in self.BASE.items() if k != "agy"}
+        with patch("config.resolve_agy_binary", return_value="/usr/bin/agy"):
+            errors = [m for lvl, m in validate_config_data(base) if lvl == "ERROR"]
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("'agy' is required when 'is_worker' is true", errors[0])
+
+    def test_agy_section_validated(self):
+        self.assertTrue(any("'agy' must be a dictionary" in e for e in self._errors(agy=True)))
+        self.assertTrue(any("'agy.enabled' must be true/false" in e for e in self._errors(agy={})))
+        self.assertTrue(any("'agy.enabled' must be true/false" in e for e in self._errors(agy={"enabled": "x"})))
+        errors = self._errors(is_worker=False, workers=[self.WORKER])
+        self.assertTrue(any("'agy' is enabled but 'is_worker' is false" in e for e in errors))
+        # A router-only node needs no agy section, and may carry a switched-off one.
+        base = {k: v for k, v in self.BASE.items() if k != "agy"}
+        for agy in ({}, {"agy": {"enabled": False}}):
+            data = dict(base, is_worker=False, workers=[self.WORKER], **agy)
+            self.assertEqual([m for lvl, m in validate_config_data(data) if lvl == "ERROR"], [])
+
+    def test_agy_binary_is_needed_only_while_agy_is_switched_on(self):
+        self.assertTrue(any("requires 'agy' CLI" in e for e in self._errors(binary=None)))
+        self.assertEqual(self._errors(binary=None, agy={"enabled": False}), [])
+
+    def test_components_list_every_configured_component_in_config_order(self):
+        cfg = self._build(
+            codex={"enabled": False}, claude=TestClaudeConfig.CLAUDE,
+            workers=[self.WORKER, dict(self.WORKER, host="w2.example.com", backend="codex", enabled=False)],
+            fallback={"enabled": True, "api_key": "sk-test-not-a-real-key"},
+        )
+        self.assertEqual(cfg.components, [
+            ("local", True), ("local-codex", False), ("local-claude", True),
+            ("w1.example.com", True), ("codex@w2.example.com", False), ("fallback", True),
+        ])
+        # The targets the router routes to are only the ones that are on.
+        self.assertEqual([w.name for w in cfg.workers], ["local", "local-claude", "w1.example.com"])
+        self.assertTrue(cfg.agy)
+
+    def test_switched_off_agy_and_fallback_are_listed_as_off(self):
+        cfg = self._build(agy={"enabled": False}, fallback={"enabled": False})
+        self.assertEqual(cfg.components, [("local", False), ("fallback", False)])
+        self.assertEqual(cfg.workers, [])
+        self.assertFalse(cfg.agy)
+        self.assertIsNone(cfg.fallback)
+
+    def test_example_config_carries_every_required_switch(self):
+        from config import BASE_DIR, build_config, read_config_data
+        data = read_config_data(os.path.join(BASE_DIR, "config.example.yaml"))
+        with patch("config.resolve_agy_binary", return_value="/usr/bin/agy"):
+            self.assertEqual(build_config(data).components, [("local", True)])
+        with patch("config.resolve_agy_binary", return_value="/usr/bin/agy"):
+            router = build_config(dict(data, is_router=True))
+        self.assertEqual(router.components, [("local", True), ("llm1.example.com", True), ("llm2.example.com", True),
+                                             ("fallback", False)])
+
+
+class TestRotationMembership(unittest.TestCase):
+    """WorkerRotation.set_workers: the pointer across a change of the ring's members."""
+
+    def _ring(self, *names):
+        return WorkerRotation([WorkerTarget(name, "u", "p") for name in names])
+
+    def _take(self, ring, n):
+        return [ring.next_worker(lambda name: True) for _ in range(n)]
+
+    def test_pointer_stays_on_the_worker_in_turn_when_another_leaves(self):
+        ring = self._ring("a", "b", "c", "d")
+        self.assertEqual(self._take(ring, 2), ["a", "b"])  # c is next
+        ring.set_workers(["a", "c", "d"])  # b, just served, leaves
+        self.assertEqual(self._take(ring, 6), ["c", "d", "a", "c", "d", "a"])
+        ring.set_workers(["c", "d"])  # a, served last, leaves: c is still next
+        self.assertEqual(self._take(ring, 3), ["c", "d", "c"])
+
+    def test_pointer_moves_to_the_next_remaining_worker_when_the_one_in_turn_leaves(self):
+        ring = self._ring("a", "b", "c", "d")
+        self.assertEqual(self._take(ring, 2), ["a", "b"])  # c is next
+        ring.set_workers(["a", "b", "d"])
+        self.assertEqual(self._take(ring, 4), ["d", "a", "b", "d"])
+        ring.set_workers(["b"])  # a was next and leaves, so does d: b is the first one after a still in the ring
+        self.assertEqual(self._take(ring, 2), ["b", "b"])
+
+    def test_a_worker_that_joins_is_served_at_its_place_without_skips_or_doubles(self):
+        ring = self._ring("a", "c", "d")
+        self.assertEqual(self._take(ring, 1), ["a"])  # c is next
+        ring.set_workers(["a", "b", "c", "d"])  # b joins just before the pointer: it waits for the pointer
+        self.assertEqual(self._take(ring, 8), ["c", "d", "a", "b", "c", "d", "a", "b"])
+        ring.set_workers(["a", "b", "c", "d", "e"])  # e joins at the end while a is next
+        self.assertEqual(self._take(ring, 5), ["c", "d", "e", "a", "b"])
+
+    def test_off_and_on_again_between_two_calls_changes_nothing(self):
+        ring = self._ring("a", "b", "c")
+        self.assertEqual(self._take(ring, 1), ["a"])
+        ring.set_workers(["a", "c"])
+        ring.set_workers(["a", "b", "c"])  # b was next, left and is back: its turn went to c
+        self.assertEqual(self._take(ring, 4), ["c", "a", "b", "c"])
+
+    def test_empty_ring_and_back(self):
+        ring = self._ring("a", "b")
+        self.assertEqual(self._take(ring, 1), ["a"])
+        ring.set_workers([])
+        self.assertEqual(self._take(ring, 1), [None])
+        ring.set_workers(["a", "b"])
+        self.assertEqual(self._take(ring, 3), ["a", "b", "a"])
+
+
+class _HotSwitchHarness(_RotationHarness):
+    """The ring of _RotationHarness (the hybrid node's own agy L, Codex C and Claude K, remote G1 and G2) and a paid
+    fallback F, built from a config.yaml in a temporary directory that the tests rewrite while the app runs.
+
+    Nothing is restarted and no app is built twice: every change reaches the app through ConfigReloader.check, on
+    the request path. Its clock is `self.tick`; `_write` moves it past the check interval."""
+
+    CODEX = {"enabled": True, "model": "gpt-6-luna", "reasoning_effort": "high", "timeout": 600}
+    CLAUDE = {"enabled": True, "model": "claude-haiku-5-5", "effort": "low", "timeout": 600}
+    FALLBACK = {"enabled": True, "api_key": "sk-test-not-a-real-key", "model": "gpt-6-luna", "timeout": 60}
+    G1 = {"host": "g1.example.com", "user": "u", "password": "p", "enabled": True}
+    G2 = {"host": "g2.example.com", "user": "u", "password": "p", "enabled": True}
+    IS_ROUTER = True
+
+    def _config(self):
+        return {
+            "is_worker": True, "is_router": True, "default_model": "Gemini 4 Hydrogen (High)", "port": 8799,
+            "user": "admin", "password": "adminpass", "agy": {"enabled": True}, "codex": dict(self.CODEX),
+            "claude": dict(self.CLAUDE), "workers": [dict(self.G1), dict(self.G2)], "rotation": {"enabled": True},
+            "fallback": dict(self.FALLBACK),
+        }
+
+    def setUp(self):
+        super().setUp()
+        from app import create_app
+        from config import ConfigReloader
+        self.dir = tempfile.mkdtemp(prefix="llm-router-test-hot-")
+        self.addCleanup(__import__("shutil").rmtree, self.dir, ignore_errors=True)
+        self.path = os.path.join(self.dir, "config.yaml")
+        self.tick = 0.0
+        self.stamp = 1_800_000_000 * 10 ** 9
+        self.polled = []
+        self.fallback_configs = []
+        self.on_post = None
+        self.loopback = False  # True: a call to the node's own backend really goes through its endpoint
+        self.claude_trackers = []
+        self.executed = []  # (backend, its setting from config) of every run of a local backend
+
+        def claude_tracker():
+            self.claude_trackers.append(ClaudeLimitsTracker(storage_path=os.path.join(self.dir, "claude_limits.json")))
+            return self.claude_trackers[-1]
+
+        def run(backend):
+            def execute(setting, *args, **kwargs):
+                self.executed.append((backend, setting))
+                return {"status": "SUCCESS", "response": backend}
+            return execute
+
+        for target, kwargs in (
+            ("config.resolve_agy_binary", {"return_value": "/usr/bin/agy"}),
+            ("config.resolve_codex_binary", {"return_value": "/usr/bin/codex"}),
+            ("config.resolve_claude_binary", {"return_value": "/usr/bin/claude"}),
+            ("app.resolve_agy_binary", {"return_value": "/usr/bin/agy"}),
+            ("app.LimitsTracker", {}),
+            ("app.CodexLimitsTracker", {}),
+            ("app.ClaudeLimitsTracker", {"side_effect": claude_tracker}),
+            ("worker.execute_prompt", {"side_effect": lambda **kw: run("agy")(kw["agy_binary"])}),
+            ("codex_executor.execute_codex_prompt", {"side_effect": run("codex")}),
+            ("claude_executor.execute_claude_prompt", {"side_effect": run("claude")}),
+        ):
+            patcher = patch(target, **kwargs)
+            setattr(self, "mock_" + target.split(".")[-1], patcher.start())
+            self.addCleanup(patcher.stop)
+        self.mock_LimitsTracker.return_value.get_limits.return_value = {"groups": {"gemini": {}}}
+        self.mock_CodexLimitsTracker.return_value.get_limits.return_value = {"groups": {"codex": {}}}
+
+        self.data = self._config()
+        self._dump()
+        self.reloader = ConfigReloader(self.path, clock=lambda: self.tick)
+        self.app = create_app(self.reloader.config, reloader=self.reloader)
+        self.client = self.app.test_client()
+        if self.IS_ROUTER:
+            self.app.blueprints["router"].refusal_cooldown.clock = lambda: self.now
+
+    def _dump(self, text=None):
+        import yaml
+        with open(self.path, "w", encoding="utf-8") as f:
+            f.write(text if text is not None else yaml.safe_dump(self.data))
+        # A new version of the file whatever the file system's time step is.
+        self.stamp += 10 ** 9
+        os.utime(self.path, ns=(self.stamp, self.stamp))
+        self.tick += 2.0
+
+    def _write(self, **changes):
+        """Rewrite config.yaml with top-level keys replaced (None removes one); the next request sees it."""
+        for key, value in changes.items():
+            if value is None:
+                self.data.pop(key, None)
+            else:
+                self.data[key] = value
+        self._dump()
+
+    def _status(self, w, timeout=4.0):
+        self.polled.append(w.name)
+        return super()._status(w, timeout)
+
+    def _post(self, url, **kwargs):
+        name = self.by_url[url]
+        if self.on_post is not None:
+            self.on_post(name)
+        if not (self.loopback and name.startswith("local")):
+            return super()._post(url, **kwargs)
+        self.posted.append(self.label[name])
+        res = self.app.test_client().post(url[len("http://127.0.0.1:8799"):], json=kwargs["json"], headers=self.AUTH)
+        return MagicMock(status_code=res.status_code, text=res.get_data(as_text=True), content=res.get_data(),
+                         headers={"Content-Type": "application/json"})
+
+    def _fallback(self, prompt, fb_config, json_schema=None):
+        self.fallback_configs.append(fb_config)
+        return {"status": "SUCCESS", "response": "fb", "source": "openai-fallback"}
+
+    def _responses(self, app, n, **body):
+        out = []
+        with patch("router.poll_worker_limits", side_effect=self._status), \
+                patch("requests.post", side_effect=self._post), \
+                patch("router.call_openai_fallback", side_effect=self._fallback):
+            for _ in range(n):
+                out.append(app.test_client().post("/router/chat", json=dict({"prompt": "test"}, **body),
+                                                  headers=self.AUTH))
+        return out
+
+    def _health(self):
+        return self.client.get("/health").get_json()
+
+    def _component(self, name):
+        return next(c for c in self._health()["components"] if c["name"] == name)
+
+    def _switch_lines(self, logs, name):
+        return [line.split(":", 2)[-1] for line in logs.output if f"Component {name} " in line]
+
+    def _check_worker_switch(self, name, off, on):
+        """Common to every kind of worker: switched off it takes no call and is not polled, the others share the
+        calls evenly; switched on it is back in the ring; the log has one line per change, whatever the traffic."""
+        label = self.label[name]
+        others = [x for x in self.RING if x != label]
+        self.assertEqual(self._calls(self.app, 5), self.RING)
+        with self.assertLogs("llm-router", level="INFO") as logs:
+            self._write(**off)
+            del self.polled[:]
+            calls = self._calls(self.app, 8)
+        self.assertEqual(Counter(calls), {x: 2 for x in others})
+        self.assertNotIn(name, self.polled)
+        self.assertEqual(self._switch_lines(logs, name), [f"Component {name} switched off by config"])
+        self.assertEqual(self._component(name), {"name": name, "enabled": False, "state": "off by config"})
+        with self.assertLogs("llm-router", level="INFO") as logs:
+            self._write(**on)
+            calls = self._calls(self.app, 10)
+        self.assertEqual(Counter(calls), {x: 2 for x in self.RING})
+        self.assertEqual(self._switch_lines(logs, name), [f"Component {name} switched on by config"])
+        self.assertEqual(self._component(name), {"name": name, "enabled": True})
+
+
+class TestHotSwitchWorkers(_HotSwitchHarness, unittest.TestCase):
+    """Each kind of worker is switched off and on while the app runs."""
+
+    def test_local_agy_switched_off_and_on_without_restart(self):
+        self._check_worker_switch("local", {"agy": {"enabled": False}}, {"agy": {"enabled": True}})
+
+    def test_local_codex_switched_off_and_on_without_restart(self):
+        self._check_worker_switch("local-codex", {"codex": dict(self.CODEX, enabled=False)}, {"codex": self.CODEX})
+
+    def test_local_claude_switched_off_and_on_without_restart(self):
+        self._check_worker_switch("local-claude", {"claude": dict(self.CLAUDE, enabled=False)},
+                                  {"claude": self.CLAUDE})
+
+    def test_remote_worker_switched_off_and_on_without_restart(self):
+        self._check_worker_switch("g1.example.com", {"workers": [dict(self.G1, enabled=False), self.G2]},
+                                  {"workers": [self.G1, self.G2]})
+
+    def test_remote_worker_removed_and_added_without_restart(self):
+        with self.assertLogs("llm-router", level="INFO") as logs:
+            self._write(workers=[self.G2])
+            self.assertEqual(Counter(self._calls(self.app, 8)), {"L": 2, "C": 2, "K": 2, "G2": 2})
+            self._write(workers=[self.G1, self.G2])
+            self.assertEqual(Counter(self._calls(self.app, 10)), {x: 2 for x in self.RING})
+        self.assertEqual(self._switch_lines(logs, "g1.example.com"),
+                         ["Component g1.example.com removed by config",
+                          "Component g1.example.com added by config, switched on"])
+
+    def test_every_worker_switched_off_sends_calls_to_the_fallback(self):
+        self._write(agy={"enabled": False}, codex={"enabled": False}, claude={"enabled": False},
+                    workers=[dict(self.G1, enabled=False), dict(self.G2, enabled=False)])
+        self.assertEqual(self._calls(self.app, 2), ["F", "F"])
+        self.assertEqual(self.posted, [])
+        health = self._health()
+        self.assertIs(health["fallback_only"], True)
+        self.assertEqual(health["workers_total"], 0)
+
+    def test_rotation_order_across_a_switch_has_no_skip_and_no_double(self):
+        self.assertEqual(self._calls(self.app, 2), ["L", "C"])  # K is next
+        self._write(codex=dict(self.CODEX, enabled=False))  # C, just served, leaves: K is still next
+        self.assertEqual(self._calls(self.app, 5), ["K", "G1", "G2", "L", "K"])  # G1 is next
+        self._write(claude=dict(self.CLAUDE, enabled=False), workers=[dict(self.G1, enabled=False), self.G2])
+        self.assertEqual(self._calls(self.app, 3), ["G2", "L", "G2"])  # G1 was next and left: G2 takes the turn
+        self._write(codex=self.CODEX, claude=self.CLAUDE, workers=[self.G1, self.G2])  # all back; L is next
+        self.assertEqual(self._calls(self.app, 7), ["L", "C", "K", "G1", "G2", "L", "C"])
+
+    def test_rotation_mode_is_switched_off_and_on_hot_and_keeps_its_pointer(self):
+        self.assertEqual(self._calls(self.app, 2), ["L", "C"])
+        self._write(rotation={"enabled": False})
+        self.assertNotIn("mode", self._health())
+        self.quota["g2.example.com"] = 0.99  # the ordinary selection: fewest in flight, then the highest 5h quota
+        self.assertEqual(self._calls(self.app, 2), ["G2", "G2"])
+        self._write(rotation={"enabled": True})
+        self.assertEqual(self._health()["mode"], "rotation")
+        self.assertEqual(self._calls(self.app, 3), ["K", "G1", "G2"])
+
+    def test_call_in_flight_ends_on_the_configuration_it_began_with(self):
+        """config.yaml switches Codex and the fallback off while a call is being answered by Codex, which refuses:
+        that call still gets its retry on the next worker of its ring, and the one after it its fallback."""
+        self.refusing = {"local-codex": (502, self.ELIGIBILITY), "local-claude": (502, self.ELIGIBILITY)}
+
+        def switch_off_during_the_call(name):
+            if name == "local-codex" and self.on_post is not None:
+                self.on_post = None
+                self._write(codex=dict(self.CODEX, enabled=False), fallback=dict(self.FALLBACK, enabled=False))
+                self.reloader.check()  # what any other request does meanwhile
+
+        self.assertEqual(self._calls(self.app, 1), ["L"])
+        self.on_post = switch_off_during_the_call
+        responses = self._responses(self.app, 1)
+        self.assertEqual(self._component("local-codex")["enabled"], False)
+        self.assertEqual(self._component("fallback")["enabled"], False)
+        # Codex refused, Claude (the retry) refused, the fallback of the call's own configuration answered.
+        self.assertEqual(self.posted, ["L", "C", "K"])
+        self.assertEqual(responses[0].headers.get("X-Routed-Worker"), "openai-fallback")
+        # The next call: no Codex, and after its two refusals no fallback.
+        self.refusing["g1.example.com"] = (502, self.ELIGIBILITY)
+        self.refusing["g2.example.com"] = (502, self.ELIGIBILITY)
+        self.now += 3600  # Claude's cooldown is over
+        res = self._responses(self.app, 1)[0]
+        self.assertEqual(res.status_code, 502)
+        self.assertNotIn("C", self.posted[3:])
+        self.assertEqual(len(self.fallback_configs), 1)
+
+    ELIGIBILITY = _RefusalHarness.ELIGIBILITY
+    SWITCHED_OFF = '{"error": "The codex backend is switched off by config (codex.enabled)", "switched_off": true}'
+
+    def test_reload_while_a_call_is_on_its_way_to_the_node_s_own_backend(self):
+        """The call was given to Codex; the request that carries it to /codex/chat is the one that sees the new
+        config.yaml. Codex's endpoint answers "switched off", which is no refusal: the call goes on to the next
+        worker, the paid API is not called and Codex gets no cooldown that would outlive its switch-on."""
+        self.loopback = True
+        self.assertEqual(self._calls(self.app, 1), ["L"])  # C is next
+
+        def switch_off_on_the_way(name):
+            if name == "local-codex":
+                self.on_post = None
+                self._write(codex=dict(self.CODEX, enabled=False))
+
+        self.on_post = switch_off_on_the_way
+        res = self._responses(self.app, 1)[0]
+        self.assertEqual((res.status_code, res.headers.get("X-Routed-Worker")), (200, "local-claude"))
+        self.assertEqual(self.posted, ["L", "C", "K"])
+        self.assertEqual([backend for backend, _ in self.executed], ["agy", "claude"])  # Codex ran nothing
+        self.assertEqual(self.fallback_configs, [])
+        health = self._health()
+        self.assertEqual((health["status"], health["workers_in_cooldown"]), ("ok", []))
+        self._write(codex=self.CODEX)
+        self.assertEqual(self._calls(self.app, 5), ["G1", "G2", "L", "C", "K"])  # Codex is served at its next turn
+
+    def test_switched_off_answer_of_a_worker_spends_no_attempt_and_starts_no_cooldown(self):
+        """A remote node switched its backend off between the router's poll and its call."""
+        self.refusing = {"local-codex": (503, self.SWITCHED_OFF), "local-claude": (502, self.ELIGIBILITY)}
+        self.assertEqual(self._calls(self.app, 2), ["L", "G1"])
+        # Codex: no attempt spent. Claude: the first attempt, refused. G1: the one retry of rotation mode.
+        self.assertEqual(self.posted, ["L", "C", "K", "G1"])
+        self.assertEqual([w["host"] for w in self._health()["workers_in_cooldown"]], ["local-claude"])
+        self.assertEqual(self.fallback_configs, [])
+
+    def test_switched_off_answer_in_the_ordinary_selection_goes_to_the_next_best_worker(self):
+        self._write(rotation={"enabled": False})
+        self.quota.update({"local-codex": 0.99, "g2.example.com": 0.95})
+        self.refusing = {"local-codex": (503, self.SWITCHED_OFF)}
+        self.assertEqual(self._calls(self.app, 1), ["G2"])
+        self.assertEqual(self.posted, ["C", "G2"])
+        self.assertEqual(self._health()["workers_in_cooldown"], [])
+        self.assertEqual(self.fallback_configs, [])
+        # An ordinary refusal still gets exactly one attempt, then the fallback.
+        self.refusing = {"local-codex": (502, self.ELIGIBILITY)}
+        self.assertEqual(self._calls(self.app, 1), ["F"])
+        self.assertEqual(self.posted, ["C", "G2", "C"])
+
+    def test_switched_off_answer_of_the_only_worker_fails_as_a_refusal(self):
+        self._only("local-codex")
+        self._write(fallback=None)
+        self.refusing = {"local-codex": (503, self.SWITCHED_OFF)}
+        res = self._responses(self.app, 1)[0]
+        self.assertEqual(res.status_code, 502)
+        self.assertEqual(res.get_json()["worker_error"], "Worker local-codex is switched off by its node's config")
+        self.assertEqual(self._health()["workers_in_cooldown"], [])
+
+
+class TestHotSwitchFallback(_HotSwitchHarness, unittest.TestCase):
+    """`fallback.enabled: false` is "no paid API at all", hot."""
+
+    def test_fallback_switched_off_and_on_when_no_worker_has_quota(self):
+        self._only()  # nobody in the ring can take a call
+        self.assertEqual(self._calls(self.app, 1), ["F"])
+        with self.assertLogs("llm-router", level="INFO") as logs:
+            self._write(fallback=dict(self.FALLBACK, enabled=False))
+            responses = self._responses(self.app, 3)
+        self.assertEqual([r.status_code for r in responses], [503, 503, 503])
+        self.assertEqual(responses[0].get_json()["error"], "No available workers with sufficient quota")
+        self.assertEqual(len(self.fallback_configs), 1)  # the paid API was not called again
+        self.assertEqual(self._switch_lines(logs, "fallback"), ["Component fallback switched off by config"])
+        self.assertEqual(self._component("fallback"), {"name": "fallback", "enabled": False, "state": "off by config"})
+        with self.assertLogs("llm-router", level="INFO") as logs:
+            self._write(fallback=self.FALLBACK)
+            self.assertEqual(self._calls(self.app, 2), ["F", "F"])
+        self.assertEqual(self._switch_lines(logs, "fallback"), ["Component fallback switched on by config"])
+        self.assertEqual(self._component("fallback"), {"name": "fallback", "enabled": True})
+
+    def test_switched_off_fallback_fails_as_a_router_without_one(self):
+        """The errors are the ones of a config with no `fallback` section at all."""
+        without = []
+        for change in ({"fallback": dict(self.FALLBACK, enabled=False)}, {"fallback": None}):
+            self._write(**change)
+            self._only()
+            no_worker = self._responses(self.app, 1)[0]
+            self.quota = {w.name: 0.9 for w in self.workers}
+            self.refusing = {w.name: (502, _RefusalHarness.ELIGIBILITY) for w in self.workers}
+            refused = self._responses(self.app, 1)[0]
+            self.refusing = {}
+            self.now += 3600
+            without.append([(no_worker.status_code, no_worker.get_json()["error"]),
+                            (refused.status_code, refused.get_json()["error"])])
+        self.assertEqual(without[0], [(503, "No available workers with sufficient quota"),
+                                      (502, "The worker failed to process the request")])
+        self.assertEqual(without[0], without[1])
+        self.assertEqual(self.fallback_configs, [])
+
+    def test_fallback_settings_are_applied_to_the_next_call(self):
+        self._only()
+        self._calls(self.app, 1)
+        self._write(fallback=dict(self.FALLBACK, model="gpt-6-terra", timeout=90, reasoning_effort="low"))
+        self._calls(self.app, 1)
+        self.assertEqual([(c.model, c.timeout, c.reasoning_effort) for c in self.fallback_configs],
+                         [("gpt-6-luna", 60, None), ("gpt-6-terra", 90, "low")])
+
+
+class TestHotReload(_HotSwitchHarness, unittest.TestCase):
+    """What a reload does with a file that is not valid, with keys that need a restart, and how often it looks."""
+
+    def test_invalid_new_config_keeps_the_old_one_and_says_so_once(self):
+        self.assertEqual(self._calls(self.app, 2), ["L", "C"])
+        for broken in ("codex:\n  enabled: maybe\n", "key: [unclosed list", "- a\n- b\n"):
+            with self.assertLogs("llm-router", level="INFO") as logs:
+                self._dump(text=broken)
+                for _ in range(3):
+                    self.tick += 2.0  # every request looks at the file again
+                    self._calls(self.app, 5)
+            errors = [line for line in logs.output if line.startswith("ERROR")]
+            self.assertEqual(len(errors), 1, errors)
+            self.assertIn("config.yaml changed but is not valid, the configuration in force stays as it was", errors[0])
+            self.assertNotIn("\n", errors[0])
+            self.assertFalse([line for line in logs.output if "Component" in line])
+            self.assertIs(self._health()["config_rejected"], True)
+            self.assertEqual(self._component("local-codex"), {"name": "local-codex", "enabled": True})
+        # 45 calls on the old ring: nobody dropped out, nobody was skipped.
+        self.assertEqual(Counter(self.posted), {"L": 10, "C": 10, "K": 9, "G1": 9, "G2": 9})
+        # A valid file is taken again.
+        self._write(codex=dict(self.CODEX, enabled=False))
+        self.assertNotIn("C", self._calls(self.app, 8))
+        self.assertNotIn("config_rejected", self._health())
+
+    def test_deleted_config_file_keeps_the_configuration_in_force(self):
+        with self.assertLogs("llm-router", level="ERROR") as logs:
+            os.remove(self.path)
+            self.tick += 2.0
+            self.assertEqual(self._calls(self.app, 5), self.RING)
+            self.tick += 2.0
+            self.assertEqual(self._calls(self.app, 5), self.RING)
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("Config file not found", logs.output[0])
+
+    def test_restart_only_key_change_warns_and_is_not_applied(self):
+        with self.assertLogs("llm-router", level="INFO") as logs:
+            self._write(port=8800, password="another-test-pass", codex=dict(self.CODEX, enabled=False))
+            self.assertEqual(self._calls(self.app, 4), ["L", "K", "G1", "G2"])  # the old password still opens the door
+        warnings = [line.split(":", 2)[-1] for line in logs.output if line.startswith("WARNING")]
+        self.assertEqual(warnings, [
+            "config.yaml: 'port' changed, takes effect after restart; the value read at startup stays in force",
+            "config.yaml: 'password' changed, takes effect after restart; the value read at startup stays in force",
+        ])
+        self.assertNotIn("another-test-pass", "\n".join(logs.output))
+        # The hot part of the same edit is in force.
+        self.assertEqual(self._switch_lines(logs, "local-codex"), ["Component local-codex switched off by config"])
+        # The node's own targets keep the port and the password the process listens with.
+        local = self.app.blueprints["router"].live.workers[0]
+        self.assertEqual((local.base_url, local.password), ("http://127.0.0.1:8799", "adminpass"))
+        self.assertEqual(self._health()["restart_pending"], ["port", "password"])
+        wrong = {"Authorization": "Basic " + base64.b64encode(b"admin:another-test-pass").decode("ascii")}
+        self.assertEqual(self.client.get("/router/status", headers=wrong).status_code, 401)
+        # Back to the values the process runs with: nothing is pending.
+        self._write(port=8799, password="adminpass")
+        self._calls(self.app, 1)
+        self.assertNotIn("restart_pending", self._health())
+
+    def test_config_valid_only_after_a_restart_keeps_the_old_one(self):
+        """The file turns the node into a worker-only one and drops the router's keys: valid as a file, not as a
+        configuration of the running router."""
+        with self.assertLogs("llm-router", level="INFO") as logs:
+            self._write(is_router=False, default_model=None, workers=None, rotation=None, fallback=None)
+            self.assertEqual(self._calls(self.app, 5), self.RING)
+        errors = [line for line in logs.output if line.startswith("ERROR")]
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("valid only after a restart (it changes is_router), the configuration in force stays", errors[0])
+        self.assertIs(self._health()["config_rejected"], True)
+
+    def test_file_is_looked_at_at_most_once_a_second_and_read_only_when_it_changed(self):
+        import config
+        with patch("config.config_file_signature", wraps=config.config_file_signature) as stat, \
+                patch("config.read_config_data", wraps=config.read_config_data) as read:
+            self.tick += 0.5
+            self._calls(self.app, 5)
+            self.assertEqual((stat.call_count, read.call_count), (0, 0))  # half a second after the startup read
+            self.tick += 0.6
+            self._calls(self.app, 5)
+            self.assertEqual((stat.call_count, read.call_count), (1, 0))  # one stat for five requests, no read
+            # A change made within the second after a look is seen by the first request after that second.
+            self._write(codex=dict(self.CODEX, enabled=False))
+            self.tick -= 1.5
+            self.assertIn("C", self._calls(self.app, 5))
+            self.assertEqual((stat.call_count, read.call_count), (1, 0))
+            self.tick += 1.5
+            self.assertNotIn("C", self._calls(self.app, 5))
+            self.assertEqual((stat.call_count, read.call_count), (2, 1))
+
+    def test_touched_file_without_a_change_switches_nothing(self):
+        with self.assertLogs("llm-router", level="INFO") as logs:
+            self._dump()
+            self.assertEqual(self._calls(self.app, 5), self.RING)
+        self.assertEqual([line.split(":", 2)[-1] for line in logs.output if "config.yaml" in line],
+                         ["config.yaml reloaded without a restart: nothing that is applied hot changed"])
+        self.assertFalse([line for line in logs.output if "Component" in line])
+
+    def test_reload_names_the_changed_keys_and_never_a_value(self):
+        with self.assertLogs("llm-router.config", level="INFO") as logs:
+            self._write(fallback=dict(self.FALLBACK, api_key="sk-another-test-key-000"),
+                        workers=[self.G1, dict(self.G2, password="another-worker-pass")],
+                        telegram_bot_token="123456789:" + "B" * 35, telegram_chat_id=-100123)
+            self._calls(self.app, 1)
+        text = "\n".join(logs.output)
+        self.assertIn("changed fallback.api_key, telegram_bot_token, telegram_chat_id, workers[2].password", text)
+        for secret in ("sk-another-test-key-000", "another-worker-pass", "B" * 35):
+            self.assertNotIn(secret, text)
+        # Applied hot: the next call to G2 carries the new password, the alerts have their Telegram sender.
+        self.assertEqual(self.app.blueprints["router"].live.workers[4].password, "another-worker-pass")
+        self.assertIsNotNone(self.app.blueprints["router"].alerts.send)
+
+    def test_default_model_is_applied_to_the_next_call(self):
+        self._calls(self.app, 1)
+        self._write(default_model="gemini-4-hydrogen-medium")
+        self._calls(self.app, 1)
+        self.assertEqual([b["model"] for b in self.bodies], ["Gemini 4 Hydrogen (High)", "gemini-4-hydrogen-medium"])
+
+    def test_background_poll_looks_at_the_config_and_leaves_a_switched_off_worker_alone(self):
+        """No request arrives: the poll cycle itself sees the switch, does not poll the worker and forgets that it
+        was offline."""
+        poller = self.app.blueprints["router"].worker_poller
+        self.offline.add("g1.example.com")
+        with patch("router.poll_worker_limits", side_effect=self._status):
+            for _ in range(3):
+                poller.run_cycle()
+            self.assertEqual([w["host"] for w in poller.snapshot()["workers_offline"]], ["g1.example.com"])
+            self._write(workers=[dict(self.G1, enabled=False), self.G2])
+            del self.polled[:]
+            poller.run_cycle()
+        self.assertEqual(sorted(self.polled), ["g2.example.com", "local", "local-claude", "local-codex"])
+        self.assertEqual(poller.snapshot()["workers_offline"], [])
+        self.assertEqual(poller.snapshot()["workers_total"], 4)
+
+
+class TestHotSwitchKeepsState(_HotSwitchHarness, unittest.TestCase):
+    """What is known about a worker's quota is not lost by switching it off and on."""
+
+    EXHAUSTED = '{"error": "RESOURCE_EXHAUSTED: You have hit your usage limit. Resets in 2h."}'
+
+    def test_router_keeps_a_worker_out_until_its_reset_across_a_switch(self):
+        self.refusing = {"local-codex": (429, self.EXHAUSTED)}
+        self.assertEqual(self._calls(self.app, 2), ["L", "K"])  # Codex refused and is out for two hours
+        self.refusing = {}
+        until = self._health()["workers_exhausted"][0]["until"]
+        self._write(codex=dict(self.CODEX, enabled=False))
+        self._calls(self.app, 4)
+        self.assertEqual(self._health()["workers_exhausted"], [])  # a switched-off worker is not reported
+        self._write(codex=self.CODEX)
+        self.now += 3600
+        self.assertNotIn("C", self._calls(self.app, 8))
+        self.assertEqual([(w["host"], w["until"]) for w in self._health()["workers_exhausted"]], [("local-codex", until)])
+        self.now += 3601  # the reset has passed
+        self.assertEqual(Counter(self._calls(self.app, 5)), {x: 1 for x in self.RING})
+
+    def test_claude_limits_survive_a_switch_in_memory_and_on_disk(self):
+        info = _rate_limit_info(five_hour=0.75, five_hour_reset=int(time.time()) + 3600,
+                                seven_day_reset=int(time.time()) + 7200)
+        self.claude_trackers[0].record(info)
+        before = self.client.get("/claude/limits", headers=self.AUTH).get_json()
+        self.assertEqual(before["groups"]["claude"]["five_hour_remaining"], 0.25)
+        self._write(claude=dict(self.CLAUDE, enabled=False))
+        self.assertEqual(self.client.get("/claude/limits", headers=self.AUTH).status_code, 503)
+        self._write(claude=self.CLAUDE)
+        self.assertEqual(self.client.get("/claude/limits", headers=self.AUTH).get_json(), before)
+        self.assertEqual(len(self.claude_trackers), 1)  # the same tracker, not a new one
+        with open(os.path.join(self.dir, "claude_limits.json"), encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["windows"]["five_hour"]["utilization"], 0.75)
+
+    def test_limits_threads_stop_while_off_and_keep_their_tracker(self):
+        for mock, change_off, change_on in (
+            (self.mock_LimitsTracker, {"agy": {"enabled": False}}, {"agy": {"enabled": True}}),
+            (self.mock_CodexLimitsTracker, {"codex": dict(self.CODEX, enabled=False)}, {"codex": self.CODEX}),
+        ):
+            tracker = mock.return_value
+            started = tracker.start.call_count
+            self.assertEqual((mock.call_count, tracker.stop.call_count), (1, 0))
+            self._write(**change_off)
+            self._health()
+            self._write(default_model="another reload while it is off")
+            self._health()
+            tracker.stop.assert_called_once_with(wait=False)
+            self.assertEqual(tracker.start.call_count, started)
+            self._write(**change_on)
+            self._health()
+            self.assertEqual((mock.call_count, tracker.stop.call_count), (1, 1))  # the same tracker, started again
+            self.assertEqual(tracker.start.call_count, started + 1)
+
+
+class TestHotSwitchLocalBackends(_HotSwitchHarness, unittest.TestCase):
+    """The worker side: the endpoints of a switched-off backend answer 503, its settings are applied hot."""
+
+    def _chat(self, prefix):
+        return self.client.post(f"{prefix}/chat", json={"prompt": "hi", "model": "m"}, headers=self.AUTH)
+
+    def test_endpoints_of_a_switched_off_backend_answer_503_and_run_nothing(self):
+        for prefix, section, off, on in (
+            ("", "agy", {"agy": {"enabled": False}}, {"agy": {"enabled": True}}),
+            ("/codex", "codex", {"codex": dict(self.CODEX, enabled=False)}, {"codex": self.CODEX}),
+            ("/claude", "claude", {"claude": dict(self.CLAUDE, enabled=False)}, {"claude": self.CLAUDE}),
+        ):
+            self.assertEqual(self._chat(prefix).status_code, 200)
+            ran = len(self.executed)
+            self._write(**off)
+            for res in (self._chat(prefix), self.client.get(f"{prefix}/limits", headers=self.AUTH)):
+                self.assertEqual(res.status_code, 503)
+                self.assertEqual(res.get_json(), {
+                    "error": f"The {section} backend is switched off by config ({section}.enabled)",
+                    "switched_off": True})
+            self.assertEqual(len(self.executed), ran)
+            # Still behind the node's password.
+            self.assertEqual(self.client.post(f"{prefix}/chat", json={"prompt": "hi"}).status_code, 401)
+            self._write(**on)
+            self.assertEqual(self._chat(prefix).status_code, 200)
+            self.assertEqual(self.client.get(f"{prefix}/limits", headers=self.AUTH).status_code, 200)
+            self.assertEqual(len(self.executed), ran + 1)
+
+    def test_backend_settings_are_applied_to_the_next_run(self):
+        self._chat("/codex")
+        self._chat("/claude")
+        self._write(codex=dict(self.CODEX, model="gpt-6-terra", reasoning_effort="low", timeout=120),
+                    claude=dict(self.CLAUDE, model="claude-fable-5-2", effort="high", timeout=90))
+        self._chat("/codex")
+        self._chat("/claude")
+        codex = [(s.model, s.reasoning_effort, s.timeout) for b, s in self.executed if b == "codex"]
+        claude = [(s.model, s.effort, s.timeout) for b, s in self.executed if b == "claude"]
+        self.assertEqual(codex, [("gpt-6-luna", "high", 600), ("gpt-6-terra", "low", 120)])
+        self.assertEqual(claude, [("claude-haiku-5-5", "low", 600), ("claude-fable-5-2", "high", 90)])
+
+
+class TestHotSwitchWorkerOnlyNode(_HotSwitchHarness, unittest.TestCase):
+    """A worker-only node with agy alone: a backend whose section is added to config.yaml later comes up hot."""
+
+    IS_ROUTER = False
+
+    def _config(self):
+        return {"is_worker": True, "is_router": False, "port": 8799, "user": "admin", "password": "adminpass",
+                "agy": {"enabled": True}}
+
+    def test_section_added_and_removed_without_restart(self):
+        self.assertEqual(self._health(), {"status": "ok", "is_worker": True, "is_router": False,
+                                          "components": [{"name": "local", "enabled": True}]})
+        self.assertEqual(self.client.get("/codex/limits", headers=self.AUTH).status_code, 503)
+        with self.assertLogs("llm-router", level="INFO") as logs:
+            self._write(codex=self.CODEX)
+            res = self.client.post("/codex/chat", json={"prompt": "hi"}, headers=self.AUTH)
+            self.assertEqual((res.status_code, res.get_json()["response"]), (200, "codex"))
+            self._write(codex=None, agy={"enabled": False})
+            self.assertEqual(self.client.post("/codex/chat", json={"prompt": "hi"}, headers=self.AUTH).status_code, 503)
+            self.assertEqual(self.client.post("/chat", json={"prompt": "hi", "model": "m"},
+                                              headers=self.AUTH).status_code, 503)
+        self.assertEqual(self._switch_lines(logs, "local-codex"),
+                         ["Component local-codex added by config, switched on",
+                          "Component local-codex removed by config"])
+        self.assertEqual(self._switch_lines(logs, "local"), ["Component local switched off by config"])
+        self.assertEqual(self._health()["components"], [{"name": "local", "enabled": False, "state": "off by config"}])
+
+
+class TestHealthComponents(_HotSwitchHarness, unittest.TestCase):
+    """One `curl /health` shows every switch, and nothing secret."""
+
+    def test_health_lists_every_component_with_its_switch(self):
+        self.assertEqual(self._health()["components"], [
+            {"name": "local", "enabled": True}, {"name": "local-codex", "enabled": True},
+            {"name": "local-claude", "enabled": True}, {"name": "g1.example.com", "enabled": True},
+            {"name": "g2.example.com", "enabled": True}, {"name": "fallback", "enabled": True},
+        ])
+        self._write(codex=dict(self.CODEX, enabled=False), workers=[self.G1, dict(self.G2, enabled=False)],
+                    fallback=dict(self.FALLBACK, enabled=False), telegram_bot_token="123456789:" + "B" * 35,
+                    telegram_chat_id=-100123)
+        res = self.client.get("/health")  # public: no password
+        off = {"enabled": False, "state": "off by config"}
+        self.assertEqual(res.get_json()["components"], [
+            {"name": "local", "enabled": True}, dict(off, name="local-codex"),
+            {"name": "local-claude", "enabled": True}, {"name": "g1.example.com", "enabled": True},
+            dict(off, name="g2.example.com"), dict(off, name="fallback"),
+        ])
+        self.assertEqual(res.get_json()["workers_total"], 3)
+        for secret in ("adminpass", "sk-test-not-a-real-key", "B" * 35, "-100123", '"p"'):
+            self.assertNotIn(secret, res.get_data(as_text=True))
+
+    def test_cooldown_of_a_switched_off_worker_does_not_degrade_health(self):
+        self.refusing = {"local-codex": (502, _RefusalHarness.ELIGIBILITY)}
+        self._calls(self.app, 2)
+        self.assertEqual(self._health()["status"], "degraded")
+        self._write(codex=dict(self.CODEX, enabled=False))
+        health = self._health()
+        self.assertEqual((health["status"], health["workers_in_cooldown"]), ("ok", []))
+        self._write(codex=self.CODEX)
+        self.assertEqual([w["host"] for w in self._health()["workers_in_cooldown"]], ["local-codex"])
+
+
+class TestTrackerRestart(unittest.TestCase):
+    """A limits thread told to stop while it is in a read does not swallow the start that follows (a backend
+    switched off and on again within one read)."""
+
+    def _check(self, tracker):
+        in_fetch, release, fetched = threading.Event(), threading.Event(), []
+
+        def fetch():
+            fetched.append(threading.current_thread())
+            in_fetch.set()
+            release.wait(5)
+
+        tracker.fetch_current_limits = fetch
+        tracker.start()
+        self.assertTrue(in_fetch.wait(5))
+        first = fetched[0]
+        started = time.monotonic()
+        tracker.stop(wait=False)
+        self.assertLess(time.monotonic() - started, 1.0)  # the reload does not wait for the read
+        in_fetch.clear()
+        tracker.start()
+        self.assertTrue(in_fetch.wait(5))  # the new thread reads at once (Codex) or after its interval (agy)
+        release.set()
+        first.join(5)
+        self.assertFalse(first.is_alive())
+        self.assertIsNot(fetched[-1], first)
+        self.assertTrue(fetched[-1].is_alive())
+        tracker.stop()
+        self.assertFalse(fetched[-1].is_alive())
+
+    def test_agy_limits_thread_starts_again_after_a_stop_without_waiting(self):
+        with tempfile.TemporaryDirectory() as d:
+            tracker = LimitsTracker(agy_binary="/usr/bin/agy", interval_seconds=0.01,
+                                    storage_path=os.path.join(d, "limits.json"))
+            self._check(tracker)
+
+    def test_codex_limits_thread_starts_again_after_a_stop_without_waiting(self):
+        from codex_limits import CodexLimitsTracker
+        with tempfile.TemporaryDirectory() as d:
+            tracker = CodexLimitsTracker(codex_binary="/usr/bin/codex", interval_seconds=0.01,
+                                         storage_path=os.path.join(d, "codex_limits.json"))
+            self._check(tracker)
 
 
 if __name__ == "__main__":

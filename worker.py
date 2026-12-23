@@ -1,20 +1,40 @@
 """Worker endpoints: /health, /limits, and /chat."""
 
 import logging
-from typing import Any, Dict
-from flask import Blueprint, jsonify, request
+from typing import Any, Dict, Optional
+from flask import Blueprint, g, jsonify, request
 
+from config import SWITCHED_OFF_FIELD
 from executor import AgyExecutionError, execute_prompt
 from limiter import LimitsTracker
 
 logger = logging.getLogger("llm-router.worker")
 
 
-def create_worker_blueprint(tracker: LimitsTracker, agy_binary: str) -> Blueprint:
+def _switchable(bp: Blueprint, section: str, tracker: Any, setting: Any) -> None:
+    """Make a backend's blueprint switchable without a restart. `bp.backend` is (limits tracker, the backend's
+    setting from config.yaml), or None while the backend is switched off (`<section>.enabled: false`, or no
+    section): its endpoints then answer HTTP 503 with SWITCHED_OFF_FIELD set and nothing of the backend runs. The
+    app replaces `bp.backend` on a config reload; a request reads it once, into `g.backend`, so a call in flight
+    ends on what it began with."""
+    bp.backend = (tracker, setting) if setting is not None else None
+
+    @bp.before_request
+    def refuse_when_switched_off():
+        g.backend = bp.backend
+        if g.backend is None:
+            return jsonify({"error": f"The {section} backend is switched off by config ({section}.enabled)",
+                            SWITCHED_OFF_FIELD: True}), 503
+        return None
+
+
+def create_worker_blueprint(tracker: Optional[LimitsTracker], agy_binary: Optional[str]) -> Blueprint:
     bp = Blueprint("worker", __name__)
+    _switchable(bp, "agy", tracker, agy_binary)
 
     @bp.route("/limits", methods=["GET"])
     def get_limits():
+        tracker, _ = g.backend
         data = tracker.get_limits()
         if not data:
             # If not yet populated by background thread, try fetching once synchronously
@@ -29,6 +49,7 @@ def create_worker_blueprint(tracker: LimitsTracker, agy_binary: str) -> Blueprin
 
     @bp.route("/chat", methods=["POST"])
     def chat():
+        _, agy_binary = g.backend
         if not request.is_json:
             return jsonify({"error": "Content-Type must be application/json"}), 400
 
@@ -87,9 +108,11 @@ def create_codex_blueprint(tracker, codex_config) -> Blueprint:
     from codex_limits import seconds_until_reset
 
     bp = Blueprint("codex_worker", __name__, url_prefix="/codex")
+    _switchable(bp, "codex", tracker, codex_config)
 
     @bp.route("/limits", methods=["GET"])
     def codex_limits():
+        tracker, _ = g.backend
         data = tracker.get_limits() or tracker.fetch_current_limits()
         if not data:
             return jsonify({"error": "Codex limits data is currently unavailable. Please check codex CLI status."}), 503
@@ -97,6 +120,7 @@ def create_codex_blueprint(tracker, codex_config) -> Blueprint:
 
     @bp.route("/chat", methods=["POST"])
     def codex_chat():
+        tracker, codex_config = g.backend
         if not request.is_json:
             return jsonify({"error": "Content-Type must be application/json"}), 400
         body: Dict[str, Any] = request.get_json(silent=True) or {}
@@ -139,13 +163,16 @@ def create_claude_blueprint(tracker, claude_config) -> Blueprint:
     from claude_executor import execute_claude_prompt
 
     bp = Blueprint("claude_worker", __name__, url_prefix="/claude")
+    _switchable(bp, "claude", tracker, claude_config)
 
     @bp.route("/limits", methods=["GET"])
     def claude_limits():
+        tracker, _ = g.backend
         return jsonify(tracker.get_limits())
 
     @bp.route("/chat", methods=["POST"])
     def claude_chat():
+        tracker, claude_config = g.backend
         if not request.is_json:
             return jsonify({"error": "Content-Type must be application/json"}), 400
         body: Dict[str, Any] = request.get_json(silent=True) or {}
