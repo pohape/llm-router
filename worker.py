@@ -125,3 +125,54 @@ def create_codex_blueprint(tracker, codex_config) -> Blueprint:
             return jsonify({"error": f"Internal server error: {e}"}), 500
 
     return bp
+
+
+def create_claude_blueprint(tracker, claude_config) -> Blueprint:
+    """The node's Claude backend under /claude: /claude/limits and /claude/chat, same contract as /codex/limits and
+    /codex/chat.
+
+    /claude/chat ignores the request's `model` and `effort`: the Claude model and effort come only from the node's
+    `claude` config. The run's time limit is the smaller of the request's `timeout` and `claude.timeout`.
+    /claude/limits always answers: the tracker learns the limits only from the runs themselves."""
+    import time
+
+    from claude_executor import execute_claude_prompt
+
+    bp = Blueprint("claude_worker", __name__, url_prefix="/claude")
+
+    @bp.route("/limits", methods=["GET"])
+    def claude_limits():
+        return jsonify(tracker.get_limits())
+
+    @bp.route("/chat", methods=["POST"])
+    def claude_chat():
+        if not request.is_json:
+            return jsonify({"error": "Content-Type must be application/json"}), 400
+        body: Dict[str, Any] = request.get_json(silent=True) or {}
+        prompt = body.get("prompt")
+        if not prompt or not isinstance(prompt, str) or not prompt.strip():
+            return jsonify({"error": "Missing or empty 'prompt' field in JSON body"}), 400
+        try:
+            timeout_val = int(body.get("timeout", claude_config.timeout))
+        except (ValueError, TypeError):
+            timeout_val = claude_config.timeout
+        timeout_val = max(1, min(timeout_val, claude_config.timeout))
+        try:
+            result = execute_claude_prompt(claude_config, prompt, timeout_val, json_schema=body.get("json_schema"),
+                                           on_rate_limit=tracker.record)
+            return jsonify(result)
+        except AgyExecutionError as e:
+            message = e.message
+            if e.status_code == 429:
+                # As for Codex: the router keeps a worker out until the reset only for a refusal carrying
+                # RESOURCE_EXHAUSTED and, ideally, "Resets in <N>s". The reset is the rejected window's, taken from
+                # the run's own rate-limit event.
+                resets_at = e.details.get("resets_at")
+                reset = int(resets_at - time.time()) if resets_at is not None else 0
+                message = f"RESOURCE_EXHAUSTED: {message}" + (f" Resets in {reset}s." if reset > 0 else "")
+            return jsonify({"error": message, "details": e.details}), e.status_code
+        except Exception as e:
+            logger.exception("Unexpected error executing claude prompt: %s", e)
+            return jsonify({"error": f"Internal server error: {e}"}), 500
+
+    return bp

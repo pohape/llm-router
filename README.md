@@ -50,7 +50,7 @@ It allows you to expose local `agy` non-interactive CLI runs over secure HTTPS a
 - **Lightweight Dependencies**: Pure Python using only `Flask`, `Requests`, `PyYAML` and `jsonschema`. No Docker or compilation required.
 - **Instant Limits Endpoint**: `/limits` is served straight from an in-memory cache. Quotas update automatically every 60 seconds in a background thread.
 - **Model-Aware Quota Routing**: Automatically separates Gemini models and Claude/GPT models to route against the correct quota bucket.
-- **One Worker Attempt per Call** (interleave mode: two, see "Interleave mode"): The call goes to exactly one worker. If it refuses (network error or timeout, HTTP 5xx, HTTP 429 quota exhaustion, or — for a request with `json_schema` — a 2xx answer without a `structured_output` that the schema accepts), the router goes straight to the fallback, or answers HTTP 502 with the worker's refusal when no fallback is configured; other workers are not tried. A worker attempt may last up to its timeout (600 s in practice) and refusals are about 1% of calls, so retrying on other workers cost the client minutes; the fallback is paid, but only for those refusals.
+- **One Worker Attempt per Call** (rotation mode: two, see "Rotation mode"): The call goes to exactly one worker. If it refuses (network error or timeout, HTTP 5xx, HTTP 429 quota exhaustion, or — for a request with `json_schema` — a 2xx answer without a `structured_output` that the schema accepts), the router goes straight to the fallback, or answers HTTP 502 with the worker's refusal when no fallback is configured; other workers are not tried. A worker attempt may last up to its timeout (600 s in practice) and refusals are about 1% of calls, so retrying on other workers cost the client minutes; the fallback is paid, but only for those refusals.
 - **OpenAI-Compatible Fallback**: Automatically invokes an external API (OpenAI, OpenRouter, Groq, Together, or local vLLM) when all workers are offline or exhausted, or the picked worker refuses.
 - **Reasoning Model Support**: Supports thinking/reasoning models (such as `o1`, `o3`, or custom reasoning models) with configurable `reasoning_effort` (`"low"`, `"medium"`, `"high"`), set in config only: a request's `effort` targets the agy model variant and is never carried over to the fallback model.
 - **Universal Response Format**: Fallback responses are normalized to match the `agy` worker schema (`response`, `status`, `conversation_id`, `duration_seconds`, `usage.input_tokens`, `usage.output_tokens`, `usage.thinking_tokens`) while preserving standard OpenAI keys (`prompt_tokens`, `completion_tokens`) for complete dual compatibility.
@@ -167,17 +167,20 @@ fallback:
 | `fallback.reasoning_effort` | `string` | No | Reasoning depth for thinking models: `"low"`, `"medium"`, `"high"`. Omit for standard models. |
 | `fallback.timeout` | `int` | No | HTTP request timeout in seconds, 1–600 (default: `120`). The fallback's own budget: it is not reduced by the request's `timeout` nor by the time spent on workers. |
 | `fallback.max_tokens` | `int` | No | Maximum completion tokens. If omitted, uses model default. |
-| `workers[].backend` | `string` | No | `agy` (default) or `codex`: which backend of that node the entry routes to (see "Codex backend"). |
-| `workers[].max_inflight` | `int` | No | Interleave mode only: calls in flight this worker gets at most. Omit = no cap. |
+| `workers[].backend` | `string` | No | `agy` (default), `codex` or `claude`: which backend of that node the entry routes to (see "Codex backend", "Claude backend"). |
 | `codex` | `object` | No | This node's Codex backend (worker side; see "Codex backend"). |
 | `codex.enabled` | `bool` | Yes* | Enables the Codex backend (*if the `codex` block is present). |
 | `codex.model` | `string` | Yes* | Codex model, e.g. `gpt-6-luna`. No default. |
 | `codex.reasoning_effort` | `string` | Yes* | `low`, `medium`, `high` or `xhigh`. No default. |
 | `codex.timeout` | `int` | Yes* | Seconds, 1–3600: upper bound of one `codex exec` run; the request's `timeout` may cut it shorter. |
-| `codex.max_inflight` | `int` | No | Interleave mode: cap for `local-codex`. |
-| `interleave` | `object` | No | Router side; off when absent (see "Interleave mode"). |
-| `interleave.enabled` | `bool` | Yes* | Turns interleave mode on. |
-| `interleave.codex_every` | `int` | No | Every N-th call is a Codex turn (default `2`: every second call). |
+| `rotation` | `object` | No | Router side; off when absent (see "Rotation mode"). |
+| `rotation.enabled` | `bool` | Yes* | Turns rotation mode on: one ring over all workers (*if the `rotation` block is present). |
+| `claude` | `object` | No | This node's Claude backend (worker side; see "Claude backend"). |
+| `claude.enabled` | `bool` | Yes* | Enables the Claude backend (*if the `claude` block is present). |
+| `claude.model` | `string` | Yes* | Passed to `--model` as is, e.g. `claude-haiku-5-5`. No default. |
+| `claude.effort` | `string` | Yes* | `low`, `medium`, `high`, `xhigh` or `max`, passed to `--effort`. No default. |
+| `claude.timeout` | `int` | Yes* | Seconds, 1–3600: upper bound of one `claude -p` run; the request's `timeout` may cut it shorter. |
+| `interleave`, `priority`, `max_inflight` | — | Refused | Removed 23.12.2026 in favour of `rotation`: a config that still carries one (a `workers` entry's, `codex.` or `claude.max_inflight` included) is a config error naming the key. |
 | `telegram_bot_token` | `string` | No | Router side: Bot API token (`<bot id>:<secret>`) for the alerts (see "Telegram alerts"). Both Telegram keys or neither. |
 | `telegram_chat_id` | `int`/`string` | No | Router side: chat the alerts go to (an integer id or `@channel`). |
 | `fallback.service_tier` | `string` | No | Sent verbatim as the request's `service_tier` (OpenAI: `"flex"` is half the price of the default tier, slower). Omit for providers without tiers. If the provider answers HTTP 429 to a tiered request (Flex has no spare capacity), the router retries once without `service_tier`, on the provider's default tier. The tier actually served is returned in the response's `service_tier`. |
@@ -212,6 +215,7 @@ A router instance is the single source of truth about its workers and adds:
 | `last_poll` | end of the last completed background poll cycle, `null` before the first one |
 | `fallback_only` | `true` when no worker can take a call: every configured worker is exhausted, in cooldown or offline, so every call goes to the fallback (HTTP 503 without one) |
 | `poller_stale` | present (and `true`) only when no poll cycle has completed for more than 5 minutes |
+| `mode` | present only in rotation mode: `"rotation"` (see "Rotation mode") |
 
 `status` is `degraded` when `workers_in_cooldown` or `workers_offline` is not empty, `poller_stale` is set or `fallback_only` is `true`; `workers_exhausted` alone keeps it `ok`. The HTTP code stays 200. Times are UTC. Nothing from the config but worker host names is shown.
 ```json
@@ -455,7 +459,7 @@ When a request arrives at `/router/chat`:
    If no workers have sufficient weekly quota, all workers are offline, or the picked worker refuses, the router transparently executes the prompt via the configured fallback API provider. Without a fallback the answer is HTTP 503 (no worker available) or HTTP 502 with the worker's refusal in `worker_error`. The fallback uses `fallback.reasoning_effort` and `fallback.timeout` from config, whatever the request says.
    **Telegram alerts** (`alerts.py`; with `telegram_bot_token` and `telegram_chat_id` set, else only logged as `ALERT`): (a) a refusal whose text says agy does not know the model (`invalid model selection ... is not recognized as a known model`) is told once per worker and model name, with the rejection text (credential-looking strings cut out) and the hint to run `agy models` on the node and set the stable model code in `default_model`; the worker still gets the ordinary 15-minute cooldown, and its repeats are not told again. (b) A call that goes to the paid fallback because no worker can take one (all offline, without quota, exhausted or in cooldown) is told once, with each worker's state. Reason: on 19.12.2026 agy 1.6.1 renamed the model's display name, every call failed for over an hour and drained the fallback's balance without anyone being told. A worker's 2xx answer re-arms its model alerts and the fallback alert; a restart of the router re-arms both. Messages are sent from a daemon thread, so a slow Telegram never delays a call.
 7. **Time budget**:
-   The request's `timeout` (default `300` s) bounds the worker attempt. The fallback then gets `fallback.timeout` in full. Worst case of one `/router/chat` call: `4 s (limits poll) + timeout + fallback.timeout`; with `timeout: 600` and `fallback.timeout: 600` that is 4 + 600 + 600 = 1204 s. A client's HTTP timeout must be at least that sum.
+   The request's `timeout` (default `300` s) bounds the worker attempt. The fallback then gets `fallback.timeout` in full. Worst case of one `/router/chat` call: `4 s (limits poll) + timeout + fallback.timeout`; with `timeout: 600` and `fallback.timeout: 600` that is 4 + 600 + 600 = 1204 s. In rotation mode a refused call is retried on one more worker: `4 s + 2 × timeout + fallback.timeout`, 4 + 1200 + 600 = 1804 s with the same values. A client's HTTP timeout must be at least that sum.
 
 ---
 
@@ -549,55 +553,124 @@ The router does not use a separate `CODEX_HOME`: that would need a copy of `auth
 refresh token that rotates on use log each other out. `--ignore-user-config` already keeps the owner's settings out
 of the router's runs; the remaining cost is that the router's calls spend the same 5-hour and weekly limits.
 
-## Interleave mode
+## Claude backend (claude.ai subscription)
 
-`interleave.enabled: true` (router side, off by default; when off, selection is exactly the ordinary one) spreads
-calls between the agy group and the Codex group:
+A worker node can offer a third backend next to agy and Codex: the Claude Code CLI (`claude -p`) logged in with a
+claude.ai subscription (OAuth). It is enabled by the node's own `claude` section and mounted under `/claude`:
 
-- Workers are grouped by backend, in config order (`local` first in hybrid mode).
-- Call k of this router process (counted from 0) is a Codex turn when `k % codex_every == codex_every - 1`,
-  otherwise an agy turn. With `codex_every: 2` and five agy workers: G1, C, G2, C, G3, C, G4, C, G5, C, G1, …
-- A turn takes the first worker of its group, starting at the group's pointer, that can take the call: online,
-  quota left, not in cooldown, not exhausted, and below its `max_inflight` (if set). The pointer moves just past
-  it. A worker that cannot take the call is skipped; it keeps its place in the cycle, so when it is back the
-  pointer reaches it on its next pass: no gap in the rotation, no burst of catch-up calls.
-- A group with no such worker gives its turn to the other group: Codex exhausted → every call round-robin over
-  the agy workers, alternation resumes by itself when Codex resets; every agy worker exhausted → every call to
-  Codex within its `max_inflight`.
-- **A busy worker is waited for, not replaced by the paid fallback.** When workers have quota but every one of
-  them is at its `max_inflight`, the call waits for a slot (up to `SLOT_WAIT_SECONDS` = 1800 s over the whole
-  call, both attempts) and takes its turn when one frees; a waiting call moves neither the turn counter nor a
-  pointer. Only when no slot frees in that time, or no worker has quota at all, the call goes to the fallback
-  (HTTP 503 without one). Before 22.12.2026 a busy group sent the call to the fallback at once: tester2 sends up
-  to 8 calls at a time against Codex's `max_inflight: 3`, so with the agy workers out of quota 1204 of 3789
-  calls on 21.12.2026 were paid for while Codex had quota and refused nothing.
-- Turn counter, pointers and in-flight counts change under one lock: concurrent calls never take the same turn.
-- **Refusal:** the refusing worker is treated as today (15-minute cooldown, or out until the quota reset; nothing
-  for a read timeout or an unusable answer), and the call is retried ONCE on the next worker of the interleave
-  order, the refused one excluded — normally a worker of the other group, since the retry takes the next turn.
-  Only a second refusal goes to the fallback. This loses fewer calls to the paid fallback than going straight to
-  it; the price is time: the worst case of one `/router/chat` call becomes
-  `4 s + SLOT_WAIT_SECONDS + 2 × timeout + fallback.timeout` (the client's HTTP timeout must cover it).
-  The retry takes a turn of its own, so after a refusal the Codex turns fall on the other parity of the call count.
-  A refusal is seen by the next call at once: the cooldown is recorded before the next selection.
-- The rotation lives in memory: a restart of the router starts again at the first worker of each group. Cooldowns
-  and quota-exhaustion records are in memory too, as before.
+| endpoint | same contract as |
+|---|---|
+| `GET /claude/limits` | `/codex/limits`, with one quota group `claude`; always HTTP 200 |
+| `POST /claude/chat` | `/codex/chat`; the same answer keys (`status`, `response`, `structured_output`, `conversation_id`, `duration_seconds`, `model`, `usage.input_tokens` / `output_tokens` / `total_tokens` / `thinking_tokens` / `cache_read_tokens`) |
 
-**Shares per subscription** with five agy workers and one Codex: `codex_every: N` gives Codex `1/N` of the calls and
-each agy worker `(1 - 1/N) / 5`.
+In hybrid mode the router gets the node's Claude as one more worker named `local-claude` (loopback, the node's own
+credentials). A remote Claude node is listed in `workers` with `backend: claude`; the router calls its
+`/claude/limits` and `/claude/chat` and names it `claude@<host>`. A Claude answer comes back with
+`X-Routed-Worker: local-claude` (or `claude@<host>`), `X-Routed-Model-Group: claude` and the answering model in
+`model`. The request's `model` and `effort` are ignored on a Claude node: both come only from `claude.model` /
+`claude.effort`. The run's time limit is the smaller of the request's `timeout` and `claude.timeout`.
+A Claude worker takes part in both selections: the ordinary one and the rotation ring.
 
-| `codex_every` | Codex | each agy worker |
+### The command
+```
+claude -p --model <claude.model> --effort <claude.effort> --output-format stream-json --verbose \
+  [--json-schema '<the request's json_schema as one JSON string>'] \
+  --tools "" --strict-mcp-config --setting-sources "" --no-session-persistence --disable-slash-commands \
+  --system-prompt "<CLAUDE_SYSTEM_PROMPT of claude_executor.py: answer only>"
+```
+- The prompt goes to stdin. The working root is `claude_workspace/`, an empty directory created at the first call
+  (git-ignored).
+- No tools, no MCP servers, no user/project settings, no session files, no skills; the system prompt replaces Claude
+  Code's own (a 52-character prompt with a schema cost 1 200 input tokens on Haiku).
+- Environment: the service's own, minus `ANTHROPIC_API_KEY` (with it the CLI bills an API key instead of the
+  subscription), plus `CLAUDE_CODE_DISABLE_CLAUDE_MDS=1` and `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`.
+- **No `--bare`**: it refuses the OAuth login, and the subscription has no other.
+
+### Output parsing
+`--output-format stream-json` prints one JSON event per line. Two are read: the last `rate_limit_event` and the
+final `result` (Claude Code 2.1.348):
+```
+{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning","resetsAt":1798128000,"rateLimitType":"seven_day","utilization":0.89,
+  "unifiedWindows":{"five_hour":{"utilization":0.19,"resetsAt":1798000200,"status":"allowed"},
+                    "seven_day":{"utilization":0.89,"resetsAt":1798128000,"status":"allowed_warning"}}}}
+{"type":"result","subtype":"success","is_error":false,"result":"{\"answer\":\"pong\"}","structured_output":{"answer":"pong"},
+  "session_id":"...","usage":{"input_tokens":2,"cache_creation_input_tokens":1198,"cache_read_input_tokens":0,"output_tokens":53,
+  "output_tokens_details":{"thinking_tokens":0}},"modelUsage":{"claude-haiku-5-5":{...}}}
+```
+`usage.input_tokens` of the answer is input + cache creation + cache read; `cache_read_tokens` is the cache read;
+`model` is the key of `modelUsage` (with several, the one with the most output tokens).
+
+| outcome | worker answer | what the router does (as for Codex) |
 |---|---|---|
-| 2 | 50 % | 10 % |
-| 3 | 33 % | 13 % |
-| 4 | 25 % | 15 % |
-| 6 | 17 % | 17 % (even) |
+| success | HTTP 200, `structured_output` | returns it |
+| no JSON object for a `json_schema` request (also result subtype `error_max_structured_output_retries`) | HTTP 200, `status: SUCCESS`, no `structured_output` | refusal without cooldown |
+| usage limit: the run failed and a window is `rejected` or at utilization ≥ 1 | HTTP 429, `RESOURCE_EXHAUSTED: ... Resets in <N>s.` (N from that window's `resetsAt`) | out of selection until the reset |
+| `is_error`, another result subtype, non-zero exit, no `result` event | HTTP 502, the text in `details.error` | 15-minute cooldown |
+| timeout (the process is killed) | HTTP 504 | 15-minute cooldown |
+
+Only `allowed` and `allowed_warning` runs were seen on a real account; the `rejected` shape and the
+`error_max_structured_output_retries` subtype follow the CLI's documentation and are covered by fakes only.
+
+### Limits come only from runs
+The CLI has no usage query that costs no quota, so there is no background polling. `ClaudeLimitsTracker` takes
+the rate-limit event of every run, successful or failed, and keeps the windows in memory and in
+`data/claude_limits.json`. `/claude/limits` → `groups.claude`:
+
+| key | value |
+|---|---|
+| `weekly_remaining`, `five_hour_remaining` | `max(0, 1 - utilization)` of the window; 0 while the window is `rejected` |
+| `weekly_utilization`, `five_hour_utilization` | the window's utilization as the CLI reported it |
+| `weekly_reset`, `weekly_reset_ts`, `five_hour_reset`, `five_hour_reset_ts` | the window's `resetsAt` (ISO UTC and UNIX seconds) |
+| `limit_reached` | a window is `rejected` and has not reset yet |
+| `known` | `false` until the first run: both windows then count as unused, and that run teaches the tracker |
+
+A window whose reset time has passed counts as unused (utilization 0) until the next run reports it again. A
+window the event does not describe keeps its last record; `unifiedWindows` lacking one, the event's top-level
+`rateLimitType` / `utilization` / `resetsAt` describe the window they name. The router skips a Claude worker whose
+weekly or 5-hour remaining is 0, exactly as any other worker.
+
+**Shared quota.** The login, and so both windows, are shared with every interactive Claude Code session on the same
+account. The tracker sees their usage only through its own runs: between two runs the numbers may be stale, and a
+run sent on stale numbers is refused once with HTTP 429, which keeps the worker out until the reset.
+
+## Rotation mode
+
+`rotation.enabled: true` (router side, off by default; when off, selection is exactly the ordinary one) sends every
+`/router/chat` call to the next worker of one ring:
+```yaml
+rotation:
+  enabled: true
+```
+- The ring holds every configured worker of every backend (agy, Claude, Codex) in config order; on a hybrid node
+  its own targets come first: `local`, `local-codex`, `local-claude`, then the `workers` list.
+- A call takes the first worker, starting at the ring's pointer, that can take it: online, quota left (the
+  ordinary rule), not in refusal cooldown, not out until a quota reset. The pointer moves just past it. A worker
+  that cannot take the call is skipped and keeps its place: when it is back the pointer reaches it on its next
+  pass, so there is no gap and no burst of catch-up calls.
+- One pointer, changed under the same lock as the in-flight counts: concurrent calls never take the same turn.
+  Nothing is capped and no call waits: 8 simultaneous calls with one eligible worker all go to that worker at once.
+- **Refusal:** the refusing worker is treated as in the ordinary selection (15-minute cooldown, or out until the
+  quota reset; nothing for a read timeout or an unusable answer), and the call is retried ONCE on the next worker of
+  the ring, the refused one excluded (`ROTATION_ATTEMPTS = 2`). A second refusal goes to the fallback, or HTTP 502
+  with the refusal when none is configured.
+- The paid fallback is never part of the ring: it is used when no worker can take the call (HTTP 503 without a
+  fallback) or after the two refusals.
+- A request that names a `model` keeps the ring. The model decides only which quota group of an agy worker counts
+  (`gemini*` → Gemini, anything else → Claude and GPT) and is forwarded as is; Codex and Claude workers stay in the
+  ring on their own quota and answer with their configured model, whatever the request names.
+- `/health` and `/router/status` carry `"mode": "rotation"`. The pointer lives in memory: a restart of the router
+  starts again at the first worker. Cooldowns and quota-exhaustion records are in memory too, as before.
+
+History: until 23.12.2026 there was an interleave mode (every N-th call a Codex turn, `interleave.codex_every`) with
+per-worker caps (`max_inflight`) and a wait for a free slot. They were removed because a cap below the client's
+concurrency either sent the overflow to the paid fallback or made it wait, and the client's own pool already
+bounds the load. A config that still carries `interleave`, `priority` or a `max_inflight` is refused.
 
 ---
 
 ## Testing
 
-Run the comprehensive test suite (197 standard library unittest tests covering the Codex backend, interleave mode, Telegram alerts, YAML configuration parsing, quota tracking, worker ranking, refusal handling, fallback mocking, and Unicode safety):
+Run the comprehensive test suite (248 standard library unittest tests covering the Codex and Claude backends, rotation mode, Telegram alerts, YAML configuration parsing, quota tracking, worker ranking, refusal handling, fallback mocking, and Unicode safety):
 
 ```bash
 venv/bin/python test_all.py -v

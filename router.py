@@ -19,7 +19,7 @@ from referencing.jsonschema import DRAFT202012
 import requests
 
 from alerts import RouterAlerts
-from config import BACKEND_AGY, BACKEND_CODEX, InterleaveConfig, WorkerTarget
+from config import BACKEND_CLAUDE, BACKEND_CODEX, WorkerTarget
 from fallback import FallbackConfig, FallbackError, call_openai_fallback, schema_is_strict_compatible
 
 logger = logging.getLogger("llm-router.router")
@@ -33,6 +33,7 @@ class WorkerStatus:
     error: Optional[str] = None
     gemini_weekly: float = 0.0
     gemini_5h: float = 0.0
+    # An agy worker: its `claude_gpt` group. A Claude worker: its own quota (its /claude/limits group `claude`).
     claude_weekly: float = 0.0
     claude_5h: float = 0.0
     raw_limits: Optional[Dict[str, Any]] = None
@@ -42,9 +43,11 @@ class WorkerStatus:
 
     def quota(self, quota_group: str) -> Tuple[float, float]:
         """(weekly remaining, 5h remaining) that decide this worker's eligibility for a call of `quota_group`.
-        A Codex worker answers every call with its configured model, so its own codex quota decides."""
+        A Codex or Claude worker answers every call with its configured model, so its own quota decides."""
         if self.target.backend == BACKEND_CODEX:
             return self.codex_weekly, self.codex_5h
+        if self.target.backend == BACKEND_CLAUDE:
+            return self.claude_weekly, self.claude_5h
         if quota_group == "gemini":
             return self.gemini_weekly, self.gemini_5h
         return self.claude_weekly, self.claude_5h
@@ -61,6 +64,20 @@ class WorkerStatus:
                     "codex": {
                         "weekly_remaining": self.codex_weekly,
                         "five_hour_remaining": self.codex_5h,
+                    },
+                },
+            }
+        if self.target.backend == BACKEND_CLAUDE:
+            return {
+                "host": self.target.name,
+                "backend": BACKEND_CLAUDE,
+                "online": self.is_online,
+                "status_code": self.status_code,
+                "error": self.error,
+                "quotas": {
+                    "claude": {
+                        "weekly_remaining": self.claude_weekly,
+                        "five_hour_remaining": self.claude_5h,
                     },
                 },
             }
@@ -110,6 +127,16 @@ def poll_worker_limits(worker: WorkerTarget, timeout: float = 4.0) -> WorkerStat
                 status_code=200,
                 codex_weekly=float(codex_info.get("weekly_remaining", 0.0)),
                 codex_5h=float(codex_info.get("five_hour_remaining", 0.0)),
+                raw_limits=data
+            )
+        if worker.backend == BACKEND_CLAUDE:
+            claude_cli_info = groups.get("claude", {})
+            return WorkerStatus(
+                target=worker,
+                is_online=True,
+                status_code=200,
+                claude_weekly=float(claude_cli_info.get("weekly_remaining", 0.0)),
+                claude_5h=float(claude_cli_info.get("five_hour_remaining", 0.0)),
                 raw_limits=data
             )
         gemini_info = groups.get("gemini", {})
@@ -252,8 +279,7 @@ class WorkerLoad:
     """
 
     def __init__(self) -> None:
-        # A Condition: a call waiting for a slot below a worker's max_inflight sleeps on it until a release.
-        self._lock = threading.Condition()
+        self._lock = threading.Lock()
         self.inflight: Dict[str, int] = {}
 
     def acquire(self, ranked: List[Tuple[WorkerStatus, float]]) -> Tuple[WorkerStatus, float]:
@@ -277,102 +303,51 @@ class WorkerLoad:
     def release(self, host: str) -> None:
         with self._lock:
             self.inflight[host] -= 1
-            self._lock.notify_all()
 
-    def acquire_interleaved(
+    def acquire_rotated(
         self,
         ranked: List[Tuple[WorkerStatus, float]],
-        rotation: "InterleaveRotation",
+        rotation: "WorkerRotation",
         exclude: Tuple[str, ...] = (),
-        wait_until: Optional[float] = None,
     ) -> Optional[Tuple[WorkerStatus, float]]:
-        """Interleave mode: the next candidate of `rotation` among `ranked` (minus `exclude`), counted as in
-        flight; None when no candidate can take the call. Turn and pointers advance under the same lock as the
-        in-flight count, so concurrent calls never take the same turn.
-
-        Every candidate at its max_inflight: the call waits for a release until `wait_until` (time.monotonic();
-        None = no waiting) and takes its turn only then, so a waiting call moves neither the turn nor a pointer."""
+        """Rotation mode: the next worker of `rotation` among `ranked` (minus `exclude`), counted as in flight;
+        None when no candidate is left. The pointer advances under the same lock as the in-flight count, so
+        concurrent calls never take the same turn. Nothing is capped and nobody waits: the in-flight count is
+        kept for the ordinary selection and for whoever reads `inflight`."""
         by_name = {item[0].target.name: item for item in ranked if item[0].target.name not in exclude}
         with self._lock:
-            def free(name: str) -> bool:
-                item = by_name.get(name)
-                if item is None:
-                    return False
-                cap = item[0].target.max_inflight
-                return cap is None or self.inflight.get(name, 0) < cap
-
-            waited = False
-            while not any(free(name) for name in by_name):
-                remaining = 0.0 if wait_until is None else wait_until - time.monotonic()
-                if not by_name or remaining <= 0:
-                    if waited:
-                        logger.warning(
-                            "No slot freed in time: every eligible worker is still at its max_inflight (%s)",
-                            ", ".join(f"{n} {self.inflight.get(n, 0)}/{by_name[n][0].target.max_inflight}"
-                                      for n in sorted(by_name)),
-                        )
-                    return None
-                if not waited:
-                    waited = True
-                    logger.info(
-                        "Every eligible worker is at its max_inflight (%s): waiting up to %.0f s for a free slot",
-                        ", ".join(f"{n} {self.inflight.get(n, 0)}/{by_name[n][0].target.max_inflight}"
-                                  for n in sorted(by_name)),
-                        remaining,
-                    )
-                self._lock.wait(remaining)
-            name = rotation.next_worker(free)
+            name = rotation.next_worker(by_name.__contains__)
             if name is None:
                 return None
             self.inflight[name] = self.inflight.get(name, 0) + 1
             return by_name[name]
 
 
-class InterleaveRotation:
-    """Turn order of the interleave mode, in memory only (a restart starts again from the first worker).
+class WorkerRotation:
+    """Rotation mode: ONE ring over all workers of every backend (agy, claude, codex) in config order, the
+    hybrid node's own targets first; in memory only (a restart starts again from the first worker).
 
-    Workers are grouped by backend in config order. Call k (counted from 0) is a codex turn when
-    k % codex_every == codex_every - 1, otherwise an agy turn: with codex_every 2 and five agy workers the
-    order is G1, C, G2, C, G3, C, G4, C, G5, C, G1, ... A turn takes the group's first worker, starting at the
-    group's pointer, that can take a call (eligible: online, quota left, not in cooldown or exhausted; and below
-    its max_inflight); the pointer then moves just past it. A worker that cannot take a call is skipped without
-    losing its place in the cycle: when it is back, the pointer reaches it on its next pass, so it gets no burst
-    of catch-up calls. A group with no free worker gives its turn to the other group. Not thread-safe by itself:
+    A call takes the first worker, starting at the ring's pointer, that can take it (`free`: online, quota left,
+    not in cooldown, not out until a quota reset); the pointer then moves just past it. A worker that cannot
+    take the call is skipped without losing its place: when it is back, the pointer reaches it on its next pass,
+    so it gets no burst of catch-up calls. The paid fallback is not in the ring. Not thread-safe by itself:
     WorkerLoad calls it under its lock."""
 
-    def __init__(self, workers: List[WorkerTarget], config: InterleaveConfig) -> None:
-        self.codex_every = config.codex_every
-        self.groups: Dict[str, List[str]] = {
-            backend: [w.name for w in workers if w.backend == backend] for backend in (BACKEND_AGY, BACKEND_CODEX)
-        }
-        self.pointers: Dict[str, int] = {BACKEND_AGY: 0, BACKEND_CODEX: 0}
-        self.calls = 0
+    def __init__(self, workers: List[WorkerTarget]) -> None:
+        self.names: List[str] = [w.name for w in workers]
+        self.pointer = 0
 
     def next_worker(self, free: Callable[[str], bool]) -> Optional[str]:
-        turn = BACKEND_CODEX if self.calls % self.codex_every == self.codex_every - 1 else BACKEND_AGY
-        self.calls += 1
-        other = BACKEND_AGY if turn == BACKEND_CODEX else BACKEND_CODEX
-        for backend in (turn, other):
-            names = self.groups[backend]
-            for step in range(len(names)):
-                index = (self.pointers[backend] + step) % len(names)
-                if free(names[index]):
-                    self.pointers[backend] = (index + 1) % len(names)
-                    return names[index]
+        for step in range(len(self.names)):
+            index = (self.pointer + step) % len(self.names)
+            if free(self.names[index]):
+                self.pointer = (index + 1) % len(self.names)
+                return self.names[index]
         return None
 
 
-# Interleave mode: worker attempts per call, the turn's worker plus one retry on the next one in the order.
-INTERLEAVE_ATTEMPTS = 2
-
-# Interleave mode: how long one call waits, over all its attempts, for a slot when every eligible worker is at its
-# max_inflight. A worker with quota left that is merely busy is available: the client sends more calls at once
-# (tester2: 8) than Codex's max_inflight (3), and with the agy workers out of quota the excess went straight to
-# the paid fallback: 1204 of 3789 calls on 21.12.2026 while Codex had quota and was refusing nothing. A slot frees
-# when a call in flight ends, at the latest after its timeout. The worst case of one /router/chat call is
-# 4 s + this wait + INTERLEAVE_ATTEMPTS x timeout + fallback.timeout, and the client's HTTP timeout must cover it
-# (tester2: 3700 s against 4 + 1800 + 2 x 600 + 600 = 3604 s).
-SLOT_WAIT_SECONDS = 1800
+# Rotation mode: worker attempts per call, the ring's next worker plus one retry on the one after it.
+ROTATION_ATTEMPTS = 2
 
 # How long a worker that refused a call is left out of selection. A worker whose account is blocked
 # (agy "Eligibility check failed": Google wants a captcha solved) answers /limits normally and keeps the
@@ -618,7 +593,7 @@ def create_router_blueprint(
     workers: List[WorkerTarget],
     default_model: str,
     fallback_config: Optional[FallbackConfig] = None,
-    interleave: Optional[InterleaveConfig] = None,
+    rotation: bool = False,
     alert_send: Optional[Callable[[str], None]] = None,
 ) -> Blueprint:
     if not default_model or not isinstance(default_model, str) or not default_model.strip():
@@ -632,10 +607,9 @@ def create_router_blueprint(
     bp.refusal_cooldown = cooldown
     alerts = RouterAlerts(send=alert_send)
     bp.alerts = alerts
-    # None = interleave mode off: the ordinary selection (fewest in flight, then highest 5h quota).
-    rotation = InterleaveRotation(workers, interleave) if interleave is not None else None
-    bp.interleave_rotation = rotation
-    bp.slot_wait_seconds = SLOT_WAIT_SECONDS
+    # None = rotation mode off: the ordinary selection (fewest in flight, then highest 5h quota).
+    ring = WorkerRotation(workers) if rotation else None
+    bp.rotation = ring
     # /health tells from these whether any worker can take a call at all.
     bp.worker_hosts = [w.name for w in workers]
 
@@ -692,6 +666,7 @@ def create_router_blueprint(
         statuses = _fetch_all_worker_statuses()
         online_count = sum(1 for s in statuses if s.is_online)
         return jsonify({
+            **({"mode": "rotation"} if ring is not None else {}),
             "total_workers": len(workers),
             "online_workers": online_count,
             "default_model": clean_default_model,
@@ -781,10 +756,9 @@ def create_router_blueprint(
 
         # 3. Mode off: exactly one attempt, the picked worker. A refusal goes straight to the fallback (or 502),
         #    never to another worker: an attempt may last the whole timeout, and a chain of them cost clients minutes.
-        #    Interleave mode: the turn's worker; after its refusal ONE retry on the next worker of the interleave
-        #    order (the refused one excluded), then the fallback. Eligible workers that are all at their
-        #    max_inflight are waited for (bp.slot_wait_seconds over the whole call) before the fallback.
-        if rotation is None:
+        #    Rotation mode: the ring's next worker; after its refusal ONE retry on the worker after it (the
+        #    refused one excluded), then the fallback. `ranked` is not empty here, so the first attempt always runs.
+        if ring is None:
             worker_status, five_hour_rem = load.acquire(ranked)
             flask_resp, refusal = _attempt(worker_status, five_hour_rem, body, model, quota_group,
                                            timeout_val, schema_validator)
@@ -793,9 +767,8 @@ def create_router_blueprint(
         else:
             refused: Tuple[str, ...] = ()
             refusal = None
-            wait_until = time.monotonic() + bp.slot_wait_seconds
-            for _ in range(INTERLEAVE_ATTEMPTS):
-                picked = load.acquire_interleaved(ranked, rotation, exclude=refused, wait_until=wait_until)
+            for _ in range(ROTATION_ATTEMPTS):
+                picked = load.acquire_rotated(ranked, ring, exclude=refused)
                 if picked is None:
                     break
                 worker_status, five_hour_rem = picked
@@ -804,19 +777,6 @@ def create_router_blueprint(
                 if flask_resp is not None:
                     return flask_resp
                 refused += (worker_status.target.name,)
-            if refusal is None:
-                # Every eligible worker stayed at its max_inflight for the whole wait: as when no worker is available.
-                if fallback_config:
-                    return _try_fallback(
-                        prompt, fallback_config, quota_group, model,
-                        statuses, json_schema=json_schema
-                    )
-                return jsonify({
-                    "error": "No available workers with sufficient quota",
-                    "quota_group": quota_group,
-                    "model": model,
-                    "workers_summary": [s.to_dict() for s in statuses]
-                }), 503
 
         if fallback_config:
             return _try_fallback(
@@ -862,11 +822,12 @@ def create_router_blueprint(
         """One call to a worker already counted in flight: (the response to return, None) or (None, the refusal).
         A refusal puts the worker into cooldown or out until its quota reset, as the refusal says."""
         target = worker_status.target
-        routed_group = BACKEND_CODEX if target.backend == BACKEND_CODEX else quota_group
+        own_model = target.backend in (BACKEND_CODEX, BACKEND_CLAUDE)
+        routed_group = target.backend if own_model else quota_group
         chat_url = target.chat_url
         logger.info(
             "Routing request (model=%s, group=%s) to %s (5h quota: %.1f%%)",
-            model if target.backend != BACKEND_CODEX else "the node's codex.model", routed_group, target.name,
+            f"the node's {target.backend}.model" if own_model else model, routed_group, target.name,
             five_hour_rem * 100
         )
 

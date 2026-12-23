@@ -23,9 +23,9 @@ password: changeme
 # Target workers list (required if is_router: true)
 # Each entry defines a remote worker node running llm-router in worker mode.
 # Optional per worker:
-#   backend: agy (default) or codex. A codex worker is a node whose own config has a `codex` section; the router
-#            calls its /codex/limits and /codex/chat and names it codex@<host>.
-#   max_inflight: calls in flight the interleave mode sends to this worker at most (omit = no cap).
+#   backend: agy (default), codex or claude. A codex worker is a node whose own config has a `codex` section; the
+#            router calls its /codex/limits and /codex/chat and names it codex@<host>. A claude worker likewise:
+#            `claude` section, /claude/limits and /claude/chat, claude@<host>.
 workers:
   - host: llm1.example.com
     user: admin
@@ -39,24 +39,35 @@ workers:
   #   user: admin
   #   password: changeme
   #   backend: codex
-  #   max_inflight: 3
 
 # Codex backend on THIS node (optional, needs is_worker: true and a logged-in `codex` CLI).
 # Mounts /codex/limits and /codex/chat next to agy's /limits and /chat. In hybrid mode the router also gets
-# it as worker 'local-codex'. Every key but max_inflight is required; nothing is defaulted in code.
+# it as worker 'local-codex'. Every key is required; nothing is defaulted in code.
 # codex:
 #   enabled: true
 #   model: gpt-6-luna
 #   reasoning_effort: high      # low, medium, high or xhigh
 #   timeout: 600                # seconds, 1..3600: upper bound of one codex run (the request's timeout may cut it)
-#   max_inflight: 3             # optional: cap for 'local-codex' in interleave mode
 
-# Interleave mode (optional, router side; off when absent or enabled: false).
-# Calls alternate between the agy group and the codex group, round-robin inside each group:
-# with codex_every 2 and five agy workers the order is G1, C, G2, C, G3, C, G4, C, G5, C, G1, ...
-# interleave:
+# Claude backend on THIS node (optional, needs is_worker: true and a `claude` CLI logged in with a claude.ai
+# subscription). Mounts /claude/limits and /claude/chat. In hybrid mode the router also gets it as worker
+# 'local-claude'. Every key is required; nothing is defaulted in code.
+# The subscription is shared with interactive Claude Code sessions on the same account; the limits are learned
+# only from the runs themselves (no background polling).
+# claude:
+#   enabled: false
+#   model: claude-haiku-5-5     # passed to --model as is
+#   effort: medium              # low, medium, high, xhigh or max, passed to --effort
+#   timeout: 600                # seconds, 1..3600: upper bound of one claude run (the request's timeout may cut it)
+
+# Rotation mode (optional, router side; off when absent or enabled: false).
+# Every call takes the next worker of ONE ring over all workers of every backend (agy, claude, codex), in config
+# order, the hybrid node's own targets first. A worker that cannot take the call (offline, no quota, in cooldown)
+# is skipped and keeps its place. The paid fallback is not in the ring: it is used when no worker can take the
+# call, or after two refusals in a row.
+# The removed keys `interleave`, `priority` and `max_inflight` (worker, codex, claude) are refused as errors.
+# rotation:
 #   enabled: true
-#   codex_every: 2              # every N-th call is a codex turn (2 = every second call, codex takes 50%)
 
 # Telegram alerts (optional, router side; both keys or neither). Sent once per outage: a worker that rejects the
 # model it is sent (agy "invalid model selection ... is not recognized"), once per worker and model until that worker

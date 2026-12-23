@@ -11,6 +11,8 @@ config.json
 data/
 # Codex's empty working root, created at the first call
 codex_workspace/
+# Claude Code's empty working root, created at the first call
+claude_workspace/
 *.log
 
 # Python cache

@@ -8,6 +8,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import yaml
 
 from alerts import TELEGRAM_CHAT_ID_RE, TELEGRAM_TOKEN_RE, TelegramConfig
+from claude_executor import VALID_CLAUDE_EFFORTS, ClaudeConfig, resolve_claude_binary
 from codex_executor import VALID_CODEX_EFFORTS, CodexConfig, resolve_codex_binary
 from fallback import (
     DEFAULT_BASE_URL,
@@ -24,9 +25,15 @@ DEFAULT_CONFIG_PATH = os.path.join(BASE_DIR, CONFIG_FILENAME)
 
 LOCAL_WORKER_NAME = "local"
 LOCAL_CODEX_WORKER_NAME = "local-codex"
+LOCAL_CLAUDE_WORKER_NAME = "local-claude"
 BACKEND_AGY = "agy"
 BACKEND_CODEX = "codex"
-VALID_BACKENDS = (BACKEND_AGY, BACKEND_CODEX)
+BACKEND_CLAUDE = "claude"
+VALID_BACKENDS = (BACKEND_AGY, BACKEND_CODEX, BACKEND_CLAUDE)
+# Keys that existed before the rotation mode and are refused now, so a config carrying one does not silently lose
+# the behaviour it asked for: the two mode sections, and the cap key of a `workers` entry, `codex` and `claude`.
+REMOVED_MODE_SECTIONS = ("interleave", "priority")
+REMOVED_CAP_KEY = "max_inflight"
 # Upper bound of codex.timeout: the router's own attempt budget is the request's `timeout` anyway.
 CODEX_MAX_TIMEOUT = 3600
 LOOPBACK_HOSTS = ("127.0.0.1", "localhost")
@@ -39,10 +46,9 @@ class WorkerTarget:
     password: str
     # Full base URL; None means https://<clean_host>. Only the hybrid node's own workers set it.
     url: Optional[str] = None
-    # Which CLI the worker runs: agy (endpoints /limits, /chat) or codex (/codex/limits, /codex/chat).
+    # Which CLI the worker runs: agy (endpoints /limits, /chat), codex (/codex/limits, /codex/chat) or claude
+    # (/claude/limits, /claude/chat).
     backend: str = BACKEND_AGY
-    # Calls in flight the interleave mode sends to this worker at most (None = no cap).
-    max_inflight: Optional[int] = None
 
     @property
     def clean_host(self) -> str:
@@ -62,13 +68,16 @@ class WorkerTarget:
     @property
     def name(self) -> str:
         """The worker's key in selection, cooldowns, /health and X-Routed-Worker: the host for an agy worker
-        (unchanged), `codex@<host>` for a remote Codex worker, `local-codex` for the hybrid node's own Codex."""
-        if self.backend == BACKEND_AGY or self.clean_host == LOCAL_CODEX_WORKER_NAME:
+        (unchanged), `codex@<host>` for a remote Codex worker, `local-codex` for the hybrid node's own Codex;
+        `claude@<host>` and `local-claude` likewise for the Claude backend."""
+        if self.backend == BACKEND_AGY or self.clean_host in (LOCAL_CODEX_WORKER_NAME, LOCAL_CLAUDE_WORKER_NAME):
             return self.clean_host
-        return f"codex@{self.clean_host}"
+        return f"{self.backend}@{self.clean_host}"
 
     @property
     def endpoint_prefix(self) -> str:
+        if self.backend == BACKEND_CLAUDE:
+            return "/claude"
         return "/codex" if self.backend == BACKEND_CODEX else ""
 
     @property
@@ -91,17 +100,16 @@ def local_worker_target(port: int, user: str, password: str) -> WorkerTarget:
     return WorkerTarget(host=LOCAL_WORKER_NAME, user=user, password=password, url=f"http://127.0.0.1:{port}")
 
 
-def local_codex_worker_target(port: int, user: str, password: str, max_inflight: Optional[int]) -> WorkerTarget:
+def local_codex_worker_target(port: int, user: str, password: str) -> WorkerTarget:
     """This node's own Codex backend: the same loopback app, endpoints under /codex."""
     return WorkerTarget(host=LOCAL_CODEX_WORKER_NAME, user=user, password=password, url=f"http://127.0.0.1:{port}",
-                        backend=BACKEND_CODEX, max_inflight=max_inflight)
+                        backend=BACKEND_CODEX)
 
 
-@dataclass
-class InterleaveConfig:
-    """Interleave mode: calls alternate between the agy group and the codex group; every `codex_every`-th call
-    is a codex turn (2 = every second call), the rest are agy turns, round-robin inside each group."""
-    codex_every: int
+def local_claude_worker_target(port: int, user: str, password: str) -> WorkerTarget:
+    """This node's own Claude backend: the same loopback app, endpoints under /claude."""
+    return WorkerTarget(host=LOCAL_CLAUDE_WORKER_NAME, user=user, password=password, url=f"http://127.0.0.1:{port}",
+                        backend=BACKEND_CLAUDE)
 
 
 @dataclass
@@ -116,8 +124,10 @@ class AppConfig:
     fallback: Optional[FallbackConfig] = None
     # This node's own Codex backend (worker side); None = not configured.
     codex: Optional[CodexConfig] = None
-    # Interleave selection (router side); None = off, the ordinary selection.
-    interleave: Optional[InterleaveConfig] = None
+    # Rotation selection (router side): one ring over all workers; False = off, the ordinary selection.
+    rotation: bool = False
+    # This node's own Claude backend (worker side); None = not configured.
+    claude: Optional[ClaudeConfig] = None
     # Telegram alerts of the router; None = alerts are only logged.
     telegram: Optional[TelegramConfig] = None
 
@@ -292,45 +302,92 @@ def _validate_codex_config(data: Dict[str, Any], worker_val: Optional[bool]) -> 
                                  f"(got: {repr(timeout)})"))
     else:
         results.append(("OK", f"Codex timeout: {timeout}s"))
-    max_inflight = codex.get("max_inflight")
-    if max_inflight is not None and not _is_positive_int(max_inflight):
-        results.append(("ERROR", f"'codex.max_inflight' must be an integer >= 1 (got: {repr(max_inflight)})"))
-    elif max_inflight is not None:
-        results.append(("OK", f"Codex max_inflight (interleave mode): {max_inflight}"))
     return results
 
 
-def _validate_interleave_config(data: Dict[str, Any], router_val: Optional[bool]) -> List[Tuple[str, str]]:
-    """The optional router-side 'interleave' section."""
-    interleave = data.get("interleave")
-    if interleave is None:
-        return [("OK", "Interleave mode: off (no 'interleave' section).")] if router_val else []
-    if not isinstance(interleave, dict):
-        return [("ERROR", "'interleave' must be a dictionary object.")]
-    enabled = parse_bool(interleave.get("enabled"))
-    if enabled is None:
-        return [("ERROR", f"'interleave.enabled' must be true/false, but got: {repr(interleave.get('enabled'))}")]
-    if not enabled:
-        return [("OK", "Interleave mode: explicitly off (enabled: false).")]
+def claude_section_enabled(data: Dict[str, Any]) -> bool:
+    claude = data.get("claude")
+    return isinstance(claude, dict) and parse_bool(claude.get("enabled")) is True
+
+
+def _validate_claude_config(data: Dict[str, Any], worker_val: Optional[bool]) -> List[Tuple[str, str]]:
+    """The optional worker-side 'claude' section: every key required, nothing defaulted."""
     results: List[Tuple[str, str]] = []
-    if not router_val:
-        results.append(("ERROR", "'interleave' is enabled but 'is_router' is false: interleave is a router mode."))
-    every = interleave.get("codex_every", 2)
-    if not _is_positive_int(every):
-        results.append(("ERROR", f"'interleave.codex_every' must be an integer >= 1 (got: {repr(every)})"))
+    claude = data.get("claude")
+    if claude is None:
         return results
+    if not isinstance(claude, dict):
+        return [("ERROR", "'claude' must be a dictionary object.")]
+    enabled = parse_bool(claude.get("enabled"))
+    if enabled is None:
+        return [("ERROR", f"'claude.enabled' must be true/false, but got: {repr(claude.get('enabled'))}")]
+    if not enabled:
+        return [("OK", "Claude backend is explicitly disabled (enabled: false).")]
+    if not worker_val:
+        results.append(("ERROR", "'claude' is enabled but 'is_worker' is false: the Claude backend runs on a worker."))
+    binary = resolve_claude_binary()
+    if not binary:
+        results.append(("ERROR", "'claude' is enabled, but the claude CLI was not found in PATH or ~/.local/bin/claude"))
+    else:
+        results.append(("OK", f"Found 'claude' CLI binary at: {binary}"))
+    model = claude.get("model")
+    if not isinstance(model, str) or not model.strip():
+        results.append(("ERROR", "'claude.model' is required: a non-empty string (e.g. 'claude-haiku-5-5')."))
+    else:
+        results.append(("OK", f"Claude model: '{model.strip()}'"))
+    effort = claude.get("effort")
+    if not isinstance(effort, str) or effort.strip().lower() not in VALID_CLAUDE_EFFORTS:
+        results.append(("ERROR", f"'claude.effort' is required, one of {list(VALID_CLAUDE_EFFORTS)} "
+                                 f"(got: {repr(effort)})"))
+    else:
+        results.append(("OK", f"Claude effort: '{effort.strip().lower()}'"))
+    timeout = claude.get("timeout")
+    if not _is_positive_int(timeout) or timeout > CODEX_MAX_TIMEOUT:
+        results.append(("ERROR", f"'claude.timeout' is required: an integer between 1 and {CODEX_MAX_TIMEOUT} "
+                                 f"(got: {repr(timeout)})"))
+    else:
+        results.append(("OK", f"Claude timeout: {timeout}s"))
+    return results
+
+
+def rotation_section_enabled(data: Dict[str, Any]) -> bool:
+    rotation = data.get("rotation")
+    return isinstance(rotation, dict) and parse_bool(rotation.get("enabled")) is True
+
+
+def _validate_rotation_config(data: Dict[str, Any], router_val: Optional[bool]) -> List[Tuple[str, str]]:
+    """The optional router-side 'rotation' section."""
+    rotation = data.get("rotation")
+    if rotation is None:
+        return [("OK", "Rotation mode: off (no 'rotation' section).")] if router_val else []
+    if not isinstance(rotation, dict):
+        return [("ERROR", "'rotation' must be a dictionary object.")]
+    enabled = parse_bool(rotation.get("enabled"))
+    if enabled is None:
+        return [("ERROR", f"'rotation.enabled' must be true/false, but got: {repr(rotation.get('enabled'))}")]
+    if not enabled:
+        return [("OK", "Rotation mode: explicitly off (enabled: false).")]
+    if not router_val:
+        return [("ERROR", "'rotation' is enabled but 'is_router' is false: rotation is a router mode.")]
+    return [("OK", "Rotation mode: on, every call takes the next worker of one ring over all workers.")]
+
+
+def _validate_removed_keys(data: Dict[str, Any]) -> List[Tuple[str, str]]:
+    """Keys of the removed interleave and priority modes and of the per-worker caps: an ERROR wherever one is
+    still present (enabled or not), naming it."""
+    results: List[Tuple[str, str]] = []
+    for section in REMOVED_MODE_SECTIONS:
+        if section in data:
+            results.append(("ERROR", f"'{section}' was removed in favour of 'rotation' (one ring over all workers): "
+                                     "delete the section and set 'rotation: {enabled: true}'."))
+    capped = [f"'{section}.{REMOVED_CAP_KEY}'" for section in (BACKEND_CODEX, BACKEND_CLAUDE)
+              if isinstance(data.get(section), dict) and REMOVED_CAP_KEY in data[section]]
     workers = data.get("workers") if isinstance(data.get("workers"), list) else []
-    backends = {str(w.get("backend", BACKEND_AGY)) for w in workers if isinstance(w, dict)}
-    if parse_bool(data.get("is_worker")):
-        backends.add(BACKEND_AGY)
-        if codex_section_enabled(data):
-            backends.add(BACKEND_CODEX)
-    for backend in VALID_BACKENDS:
-        if backend not in backends:
-            results.append(("WARN", f"Interleave is enabled but no '{backend}' worker is configured: every call "
-                                    "goes to the other group, round-robin."))
-    results.append(("OK", f"Interleave mode: on, every {every}. call is a codex turn "
-                          f"(codex share {100 / every:.0f}%)."))
+    capped += [f"Worker #{idx + 1} '{REMOVED_CAP_KEY}'" for idx, w in enumerate(workers)
+               if isinstance(w, dict) and REMOVED_CAP_KEY in w]
+    for key in capped:
+        results.append(("ERROR", f"{key} was removed in favour of 'rotation': per-worker caps no longer exist, "
+                                 "delete the key."))
     return results
 
 
@@ -542,14 +599,8 @@ def validate_config_data(data: Dict[str, Any]) -> List[Tuple[str, str]]:
                         "ERROR",
                         f"Worker #{idx + 1} 'backend' must be one of {list(VALID_BACKENDS)} (got: {repr(w_backend)}).",
                     ))
-                w_cap = w.get("max_inflight")
-                if w_cap is not None and not _is_positive_int(w_cap):
-                    results.append((
-                        "ERROR",
-                        f"Worker #{idx + 1} 'max_inflight' must be an integer >= 1 (got: {repr(w_cap)}).",
-                    ))
 
-    # 6. Codex backend (worker side) and interleave mode (router side)
+    # 6. Codex and Claude backends (worker side), rotation mode (router side), removed keys
     results.extend(_validate_codex_config(data, worker_val))
     if router_val and worker_val and codex_section_enabled(data):
         results.append((
@@ -557,7 +608,15 @@ def validate_config_data(data: Dict[str, Any]) -> List[Tuple[str, str]]:
             f"Hybrid: the local Codex backend joins routing as '{LOCAL_CODEX_WORKER_NAME}'"
             f" (http://127.0.0.1:{port}/codex).",
         ))
-    results.extend(_validate_interleave_config(data, router_val))
+    results.extend(_validate_claude_config(data, worker_val))
+    if router_val and worker_val and claude_section_enabled(data):
+        results.append((
+            "OK",
+            f"Hybrid: the local Claude backend joins routing as '{LOCAL_CLAUDE_WORKER_NAME}'"
+            f" (http://127.0.0.1:{port}/claude).",
+        ))
+    results.extend(_validate_rotation_config(data, router_val))
+    results.extend(_validate_removed_keys(data))
 
     # 7. Check fallback configuration
     results.extend(_validate_fallback_config(data))
@@ -662,12 +721,15 @@ def load_config(path: Optional[str] = None) -> AppConfig:
     hybrid = is_worker and is_router
 
     codex_cfg = _parse_codex_config(data) if is_worker else None
+    claude_cfg = _parse_claude_config(data) if is_worker else None
 
     workers_list: List[WorkerTarget] = []
     if hybrid:
         workers_list.append(local_worker_target(port, user, password))
         if codex_cfg is not None:
-            workers_list.append(local_codex_worker_target(port, user, password, codex_cfg.max_inflight))
+            workers_list.append(local_codex_worker_target(port, user, password))
+        if claude_cfg is not None:
+            workers_list.append(local_claude_worker_target(port, user, password))
     if data.get("workers") and isinstance(data["workers"], list):
         for w in data["workers"]:
             if isinstance(w, dict) and w.get("host"):
@@ -676,7 +738,6 @@ def load_config(path: Optional[str] = None) -> AppConfig:
                     user=str(w.get("user", "")),
                     password=str(w.get("password", "")),
                     backend=str(w.get("backend", BACKEND_AGY)),
-                    max_inflight=w.get("max_inflight"),
                 )
                 if hybrid and is_self_host(target.clean_host, port):
                     continue  # already present as the local worker
@@ -695,7 +756,8 @@ def load_config(path: Optional[str] = None) -> AppConfig:
         workers=workers_list,
         fallback=_parse_fallback_config(data),
         codex=codex_cfg,
-        interleave=_parse_interleave_config(data) if is_router else None,
+        rotation=is_router and rotation_section_enabled(data),
+        claude=claude_cfg,
         telegram=_parse_telegram_config(data) if is_router else None,
     )
 
@@ -710,13 +772,17 @@ def _parse_codex_config(data: Dict[str, Any]) -> Optional[CodexConfig]:
         model=codex["model"].strip(),
         reasoning_effort=codex["reasoning_effort"].strip().lower(),
         timeout=codex["timeout"],
-        max_inflight=codex.get("max_inflight"),
     )
 
 
-def _parse_interleave_config(data: Dict[str, Any]) -> Optional[InterleaveConfig]:
-    """The validated 'interleave' section, None when absent or disabled."""
-    interleave = data.get("interleave")
-    if not isinstance(interleave, dict) or parse_bool(interleave.get("enabled")) is not True:
+def _parse_claude_config(data: Dict[str, Any]) -> Optional[ClaudeConfig]:
+    """The validated 'claude' section, None when absent or disabled."""
+    if not claude_section_enabled(data):
         return None
-    return InterleaveConfig(codex_every=interleave.get("codex_every", 2))
+    claude = data["claude"]
+    return ClaudeConfig(
+        binary=resolve_claude_binary(),
+        model=claude["model"].strip(),
+        effort=claude["effort"].strip().lower(),
+        timeout=claude["timeout"],
+    )

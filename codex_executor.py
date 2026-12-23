@@ -56,7 +56,6 @@ class CodexConfig:
     model: str
     reasoning_effort: str
     timeout: int
-    max_inflight: Optional[int] = None
 
 
 def resolve_codex_binary() -> Optional[str]:

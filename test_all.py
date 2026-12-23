@@ -2387,13 +2387,12 @@ class TestWorkerPoller(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------------------------------------------
-# Codex backend and interleave mode
+# Codex backend
 # ---------------------------------------------------------------------------------------------------------------
 
 from codex_executor import CodexConfig, execute_codex_prompt, parse_codex_events  # noqa: E402
 from codex_limits import parse_codex_rate_limits, seconds_until_reset  # noqa: E402
-from config import InterleaveConfig  # noqa: E402
-from router import InterleaveRotation, WorkerLoad, poll_worker_limits, quota_exhaustion  # noqa: E402
+from router import WorkerLoad, poll_worker_limits, quota_exhaustion  # noqa: E402
 from worker import create_codex_blueprint  # noqa: E402
 
 CODEX_SUCCESS_STDOUT = "\n".join([
@@ -2623,7 +2622,7 @@ class TestCodexQuotaParsing(unittest.TestCase):
 class TestCodexConfig(unittest.TestCase):
     BASE = {"is_worker": True, "is_router": True, "default_model": "Gemini 4 Hydrogen (High)", "port": 8799,
             "user": "selfuser", "password": "selfpass"}
-    CODEX = {"enabled": True, "model": "gpt-6-luna", "reasoning_effort": "high", "timeout": 600, "max_inflight": 3}
+    CODEX = {"enabled": True, "model": "gpt-6-luna", "reasoning_effort": "high", "timeout": 600}
 
     def _validate(self, **extra):
         data = dict(self.BASE, **extra)
@@ -2650,14 +2649,14 @@ class TestCodexConfig(unittest.TestCase):
     def test_valid_codex_section(self):
         self.assertEqual(self._errors(codex=self.CODEX), [])
 
-    def test_every_codex_key_but_max_inflight_is_required(self):
+    def test_every_codex_key_is_required(self):
         for key in ("model", "reasoning_effort", "timeout"):
             section = {k: v for k, v in self.CODEX.items() if k != key}
             self.assertTrue(any(f"'codex.{key}'" in e for e in self._errors(codex=section)), key)
 
     def test_invalid_codex_values(self):
         for key, bad in (("reasoning_effort", "extreme"), ("timeout", 0), ("timeout", 99999),
-                         ("max_inflight", 0), ("model", "  "), ("enabled", "maybe")):
+                         ("model", "  "), ("enabled", "maybe")):
             self.assertTrue(self._errors(codex=dict(self.CODEX, **{key: bad})), (key, bad))
 
     def test_codex_needs_worker_mode_and_binary(self):
@@ -2668,64 +2667,608 @@ class TestCodexConfig(unittest.TestCase):
         self.assertTrue(any("is_worker" in e for e in errors))
         self.assertTrue(any("codex CLI was not found" in e for e in errors))
 
-    def test_worker_backend_and_cap_validated(self):
+    def test_worker_backend_validated(self):
         w = {"host": "w1.example.com", "user": "u", "password": "p"}
-        self.assertTrue(self._errors(workers=[dict(w, backend="claude")]))
-        self.assertTrue(self._errors(workers=[dict(w, max_inflight=-1)]))
-        self.assertEqual(self._errors(workers=[dict(w, backend="codex", max_inflight=2)]), [])
-
-    def test_interleave_validated(self):
-        self.assertTrue(self._errors(interleave={"enabled": True, "codex_every": 0}))
-        self.assertTrue(self._errors(interleave={"enabled": "x"}))
-        self.assertTrue(self._errors(is_router=False, interleave={"enabled": True}))
-        warns = [m for lvl, m in self._validate(interleave={"enabled": True}) if lvl == "WARN"]
-        self.assertTrue(any("no 'codex' worker" in w for w in warns))
-        self.assertEqual(self._errors(codex=self.CODEX, interleave={"enabled": True, "codex_every": 3}), [])
+        self.assertTrue(self._errors(workers=[dict(w, backend="llama")]))
+        self.assertEqual(self._errors(workers=[dict(w, backend="codex")]), [])
 
     def test_hybrid_with_codex_offers_local_and_local_codex(self):
-        cfg = self._load(dict(self.BASE, codex=self.CODEX, interleave={"enabled": True},
+        cfg = self._load(dict(self.BASE, codex=self.CODEX,
                               workers=[{"host": "w1.example.com", "user": "u", "password": "p"},
-                                       {"host": "w1.example.com", "user": "u", "password": "p", "backend": "codex",
-                                        "max_inflight": 2}]))
+                                       {"host": "w1.example.com", "user": "u", "password": "p", "backend": "codex"}]))
         self.assertEqual([w.name for w in cfg.workers], ["local", "local-codex", "w1.example.com", "codex@w1.example.com"])
         local_codex = cfg.workers[1]
         self.assertEqual(local_codex.chat_url, "http://127.0.0.1:8799/codex/chat")
-        self.assertEqual(local_codex.max_inflight, 3)
         self.assertEqual(cfg.workers[3].limits_url, "https://w1.example.com/codex/limits")
         self.assertEqual(cfg.workers[0].chat_url, "http://127.0.0.1:8799/chat")
         self.assertEqual(cfg.codex.model, "gpt-6-luna")
-        self.assertEqual(cfg.interleave.codex_every, 2)
 
-    def test_interleave_absent_or_disabled_is_off(self):
-        self.assertIsNone(self._load(dict(self.BASE)).interleave)
-        self.assertIsNone(self._load(dict(self.BASE, interleave={"enabled": False})).interleave)
+    def test_codex_absent_is_off(self):
         self.assertIsNone(self._load(dict(self.BASE)).codex)
 
 
-class _InterleaveHarness:
-    """Five agy workers G1..G5 and the local Codex C behind a router in interleave mode."""
+# ---------------------------------------------------------------------------------------------------------------
+# Claude backend
+# ---------------------------------------------------------------------------------------------------------------
 
-    AUTH = {"Authorization": "Basic " + base64.b64encode(b"admin:adminpass").decode("ascii")}
+import os  # noqa: E402
+
+from claude_executor import (  # noqa: E402
+    CLAUDE_WORKSPACE_DIR, ClaudeConfig, build_claude_command, execute_claude_prompt, parse_claude_events,
+)
+from claude_limits import ClaudeLimitsTracker, parse_claude_rate_limit, usage_limit_reset  # noqa: E402
+from router import structured_output_refusal  # noqa: E402
+from worker import create_claude_blueprint  # noqa: E402
+
+CLAUDE_NOW = 1_798_000_000
+CLAUDE_5H_RESET = CLAUDE_NOW + 3600
+CLAUDE_WEEK_RESET = CLAUDE_NOW + 100_000
+CLAUDE_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["answer"],
+                 "properties": {"answer": {"type": "string"}}}
+
+
+def _rate_limit_info(five_hour=0.11, seven_day=0.88, five_hour_status="allowed", seven_day_status="allowed_warning",
+                     five_hour_reset=CLAUDE_5H_RESET, seven_day_reset=CLAUDE_WEEK_RESET):
+    return {
+        "status": seven_day_status, "resetsAt": seven_day_reset, "rateLimitType": "seven_day",
+        "utilization": seven_day, "overageStatus": "rejected", "isUsingOverage": False,
+        "unifiedWindows": {
+            "five_hour": {"utilization": five_hour, "resetsAt": five_hour_reset, "status": five_hour_status},
+            "seven_day": {"utilization": seven_day, "resetsAt": seven_day_reset, "status": seven_day_status},
+        },
+    }
+
+
+def _claude_stdout(event=None, rate_limits=None, **result_fields):
+    """A stream-json run: init, the rate-limit events, an assistant line, the result event (`event` replaces it,
+    an empty one leaves it out; `result_fields` change fields of the default one)."""
+    result = event
+    if result is None:
+        result = {
+            "type": "result", "subtype": "success", "is_error": False, "result": "{\"answer\":\"pong\"}",
+            "structured_output": {"answer": "pong"}, "session_id": "s-1", "total_cost_usd": 0.0146,
+            "duration_ms": 89251, "num_turns": 2, "api_error_status": None,
+            "usage": {"input_tokens": 2, "cache_creation_input_tokens": 22311, "cache_read_input_tokens": 100,
+                      "output_tokens": 20350, "output_tokens_details": {"thinking_tokens": 19400}},
+            "modelUsage": {"claude-haiku-5-5": {"inputTokens": 2, "outputTokens": 20350}},
+        }
+        result.update(result_fields)
+    lines = [{"type": "system", "subtype": "init", "session_id": "s-1"}]
+    for info in ([_rate_limit_info()] if rate_limits is None else rate_limits):
+        lines.append({"type": "rate_limit_event", "rate_limit_info": info})
+    lines.append({"type": "assistant", "message": {"content": []}})
+    if result:
+        lines.append(result)
+    return "banner\n{bad json\n" + "\n".join(json.dumps(line) for line in lines)
+
+
+def _claude_cfg(**kw):
+    values = dict(binary="/usr/bin/claude", model="claude-haiku-5-5", effort="medium", timeout=600)
+    values.update(kw)
+    return ClaudeConfig(**values)
+
+
+class TestClaudeExecutor(unittest.TestCase):
+    """`claude -p --output-format stream-json` output parsed into the Codex worker's answer shape."""
+
+    def test_success_with_schema_has_codex_shape(self):
+        seen = []
+        with patch("claude_executor.subprocess.run", return_value=_proc(_claude_stdout(), stderr="")) as run, \
+                patch.dict(os.environ, {"ANTHROPIC_API_KEY": "sk-not-for-the-cli"}):
+            res = execute_claude_prompt(_claude_cfg(), "the prompt", 600, json_schema=CLAUDE_SCHEMA,
+                                        on_rate_limit=seen.append)
+        self.assertEqual(res["status"], "SUCCESS")
+        self.assertEqual(res["response"], "{\"answer\":\"pong\"}")
+        self.assertEqual(res["structured_output"], {"answer": "pong"})
+        self.assertEqual(res["model"], "claude-haiku-5-5")
+        self.assertEqual(res["conversation_id"], "s-1")
+        self.assertEqual(res["usage"], {"input_tokens": 22413, "output_tokens": 20350, "total_tokens": 42763,
+                                        "thinking_tokens": 19400, "cache_read_tokens": 100})
+        self.assertEqual(set(res), {"status", "response", "structured_output", "conversation_id",
+                                    "duration_seconds", "model", "usage"})
+        self.assertEqual(seen, [_rate_limit_info()])
+        cmd = run.call_args.args[0]
+        self.assertEqual(cmd[:2], ["/usr/bin/claude", "-p"])
+        self.assertEqual(cmd[cmd.index("--model") + 1], "claude-haiku-5-5")
+        self.assertEqual(cmd[cmd.index("--effort") + 1], "medium")
+        self.assertEqual(cmd[cmd.index("--output-format") + 1], "stream-json")
+        self.assertEqual(json.loads(cmd[cmd.index("--json-schema") + 1]), CLAUDE_SCHEMA)
+        self.assertEqual(cmd[cmd.index("--tools") + 1], "")
+        self.assertEqual(cmd[cmd.index("--setting-sources") + 1], "")
+        for flag in ("--verbose", "--strict-mcp-config", "--no-session-persistence", "--disable-slash-commands",
+                     "--system-prompt"):
+            self.assertIn(flag, cmd)
+        self.assertNotIn("--bare", cmd)
+        kwargs = run.call_args.kwargs
+        self.assertEqual(kwargs["input"], "the prompt")
+        self.assertEqual(kwargs["timeout"], 600)
+        self.assertEqual(kwargs["cwd"], CLAUDE_WORKSPACE_DIR)
+        self.assertNotIn("ANTHROPIC_API_KEY", kwargs["env"])
+        self.assertEqual(kwargs["env"]["CLAUDE_CODE_DISABLE_CLAUDE_MDS"], "1")
+        self.assertEqual(kwargs["env"]["CLAUDE_CODE_DISABLE_AUTO_MEMORY"], "1")
+        self.assertEqual(kwargs["env"]["PATH"], os.environ["PATH"])
+
+    def test_text_request_has_no_json_schema_flag(self):
+        out = _claude_stdout(result="plain answer", structured_output=None)
+        with patch("claude_executor.subprocess.run", return_value=_proc(out, stderr="")) as run:
+            res = execute_claude_prompt(_claude_cfg(), "p", 600)
+        self.assertNotIn("--json-schema", run.call_args.args[0])
+        self.assertNotIn("structured_output", res)
+        self.assertEqual(res["response"], "plain answer")
+
+    def test_command_passes_model_and_effort_as_configured(self):
+        cmd = build_claude_command(_claude_cfg(model="haiku", effort="low"), None)
+        self.assertEqual((cmd[cmd.index("--model") + 1], cmd[cmd.index("--effort") + 1]), ("haiku", "low"))
+
+    def test_structured_output_falls_back_to_the_result_text(self):
+        out = _claude_stdout(structured_output=None)
+        with patch("claude_executor.subprocess.run", return_value=_proc(out, stderr="")):
+            res = execute_claude_prompt(_claude_cfg(), "p", 600, json_schema=CLAUDE_SCHEMA)
+        self.assertEqual(res["structured_output"], {"answer": "pong"})
+
+    def test_non_json_answer_is_success_without_structured_output(self):
+        out = _claude_stdout(result="sorry, no", structured_output=None)
+        with patch("claude_executor.subprocess.run", return_value=_proc(out, stderr="")):
+            res = execute_claude_prompt(_claude_cfg(), "p", 600, json_schema=CLAUDE_SCHEMA)
+        self.assertEqual(res["status"], "SUCCESS")
+        self.assertNotIn("structured_output", res)
+
+    def test_schema_retries_exhausted_is_success_without_structured_output(self):
+        result = {"type": "result", "subtype": "error_max_structured_output_retries", "is_error": True,
+                  "session_id": "s-2", "usage": {"input_tokens": 5, "output_tokens": 7}}
+        with patch("claude_executor.subprocess.run", return_value=_proc(_claude_stdout(event=result), returncode=1,
+                                                                        stderr="")):
+            res = execute_claude_prompt(_claude_cfg(), "p", 600, json_schema=CLAUDE_SCHEMA)
+        self.assertEqual(res["status"], "SUCCESS")
+        self.assertNotIn("structured_output", res)
+        self.assertEqual(res["model"], "claude-haiku-5-5")
+
+    def test_model_is_the_model_usage_key_with_most_output(self):
+        out = _claude_stdout(modelUsage={"claude-haiku-5-5": {"outputTokens": 3},
+                                         "claude-fable-5-2": {"outputTokens": 900}})
+        with patch("claude_executor.subprocess.run", return_value=_proc(out, stderr="")):
+            self.assertEqual(execute_claude_prompt(_claude_cfg(), "p", 600)["model"], "claude-fable-5-2")
+        out = _claude_stdout(modelUsage={})
+        with patch("claude_executor.subprocess.run", return_value=_proc(out, stderr="")):
+            self.assertEqual(execute_claude_prompt(_claude_cfg(), "p", 600)["model"], "claude-haiku-5-5")
+
+    def test_is_error_is_502_with_the_result_text(self):
+        out = _claude_stdout(is_error=True, result="Invalid API key · Please run /login", structured_output=None)
+        seen = []
+        with patch("claude_executor.subprocess.run", return_value=_proc(out, returncode=1, stderr="noise")):
+            with self.assertRaises(AgyExecutionError) as ctx:
+                execute_claude_prompt(_claude_cfg(), "p", 600, json_schema=CLAUDE_SCHEMA, on_rate_limit=seen.append)
+        self.assertEqual(ctx.exception.status_code, 502)
+        self.assertIn("Please run /login", ctx.exception.message)
+        self.assertIn("Please run /login", ctx.exception.details["error"])
+        self.assertNotIn("stderr", ctx.exception.details)
+        self.assertEqual(len(seen), 1)
+
+    def test_nonzero_exit_with_a_success_result_is_502(self):
+        with patch("claude_executor.subprocess.run", return_value=_proc(_claude_stdout(), returncode=3,
+                                                                        stderr="boom")):
+            with self.assertRaises(AgyExecutionError) as ctx:
+                execute_claude_prompt(_claude_cfg(), "p", 600)
+        self.assertEqual(ctx.exception.status_code, 502)
+        self.assertIn("boom", ctx.exception.message)
+
+    def test_no_result_event_is_502(self):
+        for stdout, stderr, expected in ((_claude_stdout(event={}), "", "no result event (exit code 0)"),
+                                         ("not json at all", "crashed", "crashed")):
+            with patch("claude_executor.subprocess.run", return_value=_proc(stdout, stderr=stderr)):
+                with self.assertRaises(AgyExecutionError) as ctx:
+                    execute_claude_prompt(_claude_cfg(), "p", 600)
+            self.assertEqual(ctx.exception.status_code, 502)
+            self.assertIn(expected, ctx.exception.message)
+
+    def test_rejected_window_is_429_with_its_reset(self):
+        info = _rate_limit_info(seven_day=1.0, seven_day_status="rejected")
+        out = _claude_stdout(is_error=True, result="You've hit your limit", structured_output=None,
+                             rate_limits=[_rate_limit_info(), info])
+        with patch("claude_executor.subprocess.run", return_value=_proc(out, returncode=1, stderr="")):
+            with self.assertRaises(AgyExecutionError) as ctx:
+                execute_claude_prompt(_claude_cfg(), "p", 600)
+        self.assertEqual(ctx.exception.status_code, 429)
+        self.assertIn("usage limit reached", ctx.exception.message)
+        self.assertEqual(ctx.exception.details["resets_at"], CLAUDE_WEEK_RESET)
+
+    def test_failed_run_at_full_utilization_is_429(self):
+        info = _rate_limit_info(five_hour=1.0, five_hour_status="allowed_warning")
+        out = _claude_stdout(is_error=True, result="limit", structured_output=None, rate_limits=[info])
+        with patch("claude_executor.subprocess.run", return_value=_proc(out, returncode=1, stderr="")):
+            with self.assertRaises(AgyExecutionError) as ctx:
+                execute_claude_prompt(_claude_cfg(), "p", 600)
+        self.assertEqual(ctx.exception.status_code, 429)
+        self.assertEqual(ctx.exception.details["resets_at"], CLAUDE_5H_RESET)
+
+    def test_successful_run_at_full_utilization_is_an_answer(self):
+        info = _rate_limit_info(five_hour=1.0, five_hour_status="allowed_warning")
+        with patch("claude_executor.subprocess.run", return_value=_proc(_claude_stdout(rate_limits=[info]),
+                                                                        stderr="")):
+            self.assertEqual(execute_claude_prompt(_claude_cfg(), "p", 600)["status"], "SUCCESS")
+
+    def test_timeout_is_504_and_still_reports_the_rate_limit(self):
+        import subprocess as sp
+        partial = _claude_stdout(event={}).encode("utf-8")
+        seen = []
+        with patch("claude_executor.subprocess.run",
+                   side_effect=sp.TimeoutExpired(cmd="claude", timeout=5, output=partial)):
+            with self.assertRaises(AgyExecutionError) as ctx:
+                execute_claude_prompt(_claude_cfg(), "p", 5, on_rate_limit=seen.append)
+        self.assertEqual(ctx.exception.status_code, 504)
+        self.assertEqual(seen, [_rate_limit_info()])
+
+    def test_parse_events_keeps_the_last_rate_limit(self):
+        first, last = _rate_limit_info(five_hour=0.10), _rate_limit_info(five_hour=0.12)
+        events = parse_claude_events(_claude_stdout(rate_limits=[first, last]))
+        self.assertEqual(events["rate_limit"], last)
+        self.assertEqual(events["result"]["subtype"], "success")
+        self.assertEqual(parse_claude_events("banner\n{bad"), {"result": None, "rate_limit": None})
+
+    def test_bad_prompt_and_schema_are_400(self):
+        for prompt, schema in (("  ", None), ("p", {"type": "array"})):
+            with self.assertRaises(AgyExecutionError) as ctx:
+                execute_claude_prompt(_claude_cfg(), prompt, 600, json_schema=schema)
+            self.assertEqual(ctx.exception.status_code, 400)
+
+
+class TestClaudeLimits(unittest.TestCase):
+    """The tracker: plain remaining quota from the last rate-limit event of a run, no polling."""
 
     def setUp(self):
-        self.g = [WorkerTarget(f"g{i}.example.com", "u", "p") for i in range(1, 6)]
+        self.dir = tempfile.mkdtemp(prefix="llm-router-test-claude-")
+        self.path = os.path.join(self.dir, "claude_limits.json")
+        self.now = float(CLAUDE_NOW)
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def _tracker(self):
+        return ClaudeLimitsTracker(storage_path=self.path, clock=lambda: self.now)
+
+    def test_unknown_state_has_full_remaining(self):
+        payload = self._tracker().get_limits()
+        group = payload["groups"]["claude"]
+        self.assertFalse(group["known"])
+        self.assertFalse(group["limit_reached"])
+        self.assertEqual((group["weekly_remaining"], group["five_hour_remaining"]), (1.0, 1.0))
+        self.assertEqual((group["weekly_utilization"], group["five_hour_utilization"]), (0.0, 0.0))
+        self.assertIsNone(group["weekly_reset_ts"])
+        self.assertIsNone(payload["updated_at"])
+        self.assertFalse(os.path.exists(self.path))
+
+    def test_remaining_is_one_minus_utilization(self):
+        tracker = self._tracker()
+        tracker.record(_rate_limit_info(five_hour=0.11, seven_day=0.88))
+        payload = tracker.get_limits()
+        group = payload["groups"]["claude"]
+        self.assertEqual(group["name"], "Claude")
+        self.assertTrue(group["known"])
+        self.assertAlmostEqual(group["weekly_remaining"], 0.12)
+        self.assertAlmostEqual(group["five_hour_remaining"], 0.89)
+        self.assertEqual((group["weekly_utilization"], group["five_hour_utilization"]), (0.88, 0.11))
+        self.assertEqual((group["weekly_reset_ts"], group["five_hour_reset_ts"]), (CLAUDE_WEEK_RESET, CLAUDE_5H_RESET))
+        self.assertEqual(group["five_hour_reset"], "2026-12-23T05:26:40Z")
+        self.assertFalse(group["limit_reached"])
+        self.assertEqual(payload["updated_at"], CLAUDE_NOW)
+        self.assertEqual(payload["updated_at_iso"], "2026-12-23T04:26:40Z")
+
+    def test_utilization_above_one_has_zero_remaining(self):
+        tracker = self._tracker()
+        tracker.record(_rate_limit_info(five_hour=1.07))
+        self.assertEqual(tracker.claude_group()["five_hour_remaining"], 0.0)
+
+    def test_window_whose_reset_is_in_the_past_counts_as_unused(self):
+        tracker = self._tracker()
+        tracker.record(_rate_limit_info(five_hour=0.95, seven_day=0.88))
+        self.now = CLAUDE_5H_RESET + 1
+        group = tracker.claude_group()
+        self.assertEqual((group["five_hour_utilization"], group["five_hour_remaining"]), (0.0, 1.0))
+        self.assertIsNone(group["five_hour_reset_ts"])
+        self.assertAlmostEqual(group["weekly_remaining"], 0.12)
+        self.assertTrue(group["known"])
+
+    def test_rejected_window_is_limit_reached_until_its_reset(self):
+        tracker = self._tracker()
+        tracker.record(_rate_limit_info(five_hour=0.3, seven_day=0.97, seven_day_status="rejected"))
+        group = tracker.claude_group()
+        self.assertTrue(group["limit_reached"])
+        self.assertEqual(group["weekly_remaining"], 0.0)
+        self.assertAlmostEqual(group["five_hour_remaining"], 0.7)
+        self.now = CLAUDE_WEEK_RESET + 1
+        group = tracker.claude_group()
+        self.assertFalse(group["limit_reached"])
+        self.assertEqual(group["weekly_remaining"], 1.0)
+
+    def test_persistence_round_trip(self):
+        self._tracker().record(_rate_limit_info(five_hour=0.4, seven_day=0.6))
+        with open(self.path, encoding="utf-8") as f:
+            stored = json.load(f)
+        self.assertEqual(stored["windows"]["five_hour"],
+                         {"utilization": 0.4, "resets_at": CLAUDE_5H_RESET, "status": "allowed",
+                          "recorded_at": CLAUDE_NOW})
+        self.assertEqual([n for n in os.listdir(self.dir)], ["claude_limits.json"])
+        reloaded = self._tracker().get_limits()
+        self.assertEqual(reloaded["updated_at"], CLAUDE_NOW)
+        self.assertAlmostEqual(reloaded["groups"]["claude"]["five_hour_remaining"], 0.6)
+        self.assertAlmostEqual(reloaded["groups"]["claude"]["weekly_remaining"], 0.4)
+
+    def test_unreadable_file_starts_unknown(self):
+        with open(self.path, "w", encoding="utf-8") as f:
+            f.write("{not json")
+        self.assertFalse(self._tracker().claude_group()["known"])
+
+    def test_missing_window_falls_back_to_the_top_level_and_keeps_the_other(self):
+        tracker = self._tracker()
+        tracker.record(_rate_limit_info(five_hour=0.25, seven_day=0.5))
+        # The next event names only the weekly window, at the top level.
+        tracker.record({"status": "allowed", "resetsAt": CLAUDE_WEEK_RESET, "rateLimitType": "seven_day",
+                        "utilization": 0.55})
+        group = tracker.claude_group()
+        self.assertAlmostEqual(group["weekly_remaining"], 0.45)
+        self.assertAlmostEqual(group["five_hour_remaining"], 0.75)
+        # A first event with one window only: the other one is unused, as far as the tracker knows.
+        os.remove(self.path)
+        fresh = self._tracker()
+        fresh.record({"status": "allowed", "resetsAt": CLAUDE_5H_RESET, "rateLimitType": "five_hour",
+                      "utilization": 0.3, "unifiedWindows": {}})
+        group = fresh.claude_group()
+        self.assertTrue(group["known"])
+        self.assertAlmostEqual(group["five_hour_remaining"], 0.7)
+        self.assertEqual((group["weekly_remaining"], group["weekly_reset_ts"]), (1.0, None))
+
+    def test_window_without_reset_time_expires_after_its_own_length(self):
+        tracker = self._tracker()
+        tracker.record({"rateLimitType": "five_hour", "utilization": 1.0, "status": "rejected"})
+        self.assertEqual(tracker.claude_group()["five_hour_remaining"], 0.0)
+        self.now += 5 * 3600 + 1
+        self.assertEqual(tracker.claude_group()["five_hour_remaining"], 1.0)
+
+    def test_event_without_a_known_window_changes_nothing(self):
+        tracker = self._tracker()
+        tracker.record({"status": "allowed", "rateLimitType": "overage", "utilization": 0.5})
+        tracker.record("garbage")
+        self.assertFalse(tracker.claude_group()["known"])
+        self.assertFalse(os.path.exists(self.path))
+
+    def test_top_level_rejected_marks_its_window(self):
+        info = _rate_limit_info(seven_day_status="rejected")
+        info["unifiedWindows"]["seven_day"]["status"] = "allowed_warning"
+        self.assertEqual(parse_claude_rate_limit(info)["seven_day"]["status"], "rejected")
+
+    def test_usage_limit_reset(self):
+        self.assertEqual(usage_limit_reset(_rate_limit_info(), failed=True), (False, None))
+        self.assertEqual(usage_limit_reset(None, failed=True), (False, None))
+        rejected = _rate_limit_info(five_hour_status="rejected")
+        self.assertEqual(usage_limit_reset(rejected, failed=False), (True, CLAUDE_5H_RESET))
+        full = _rate_limit_info(seven_day=1.0)
+        self.assertEqual(usage_limit_reset(full, failed=True), (True, CLAUDE_WEEK_RESET))
+        self.assertEqual(usage_limit_reset(full, failed=False), (False, None))
+        other = {"status": "rejected", "rateLimitType": "seven_day_opus", "resetsAt": 42, "utilization": 1.0}
+        self.assertEqual(usage_limit_reset(other, failed=True), (True, 42))
+
+
+class TestClaudeWorkerEndpoints(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="llm-router-test-claude-")
+        self.tracker = ClaudeLimitsTracker(storage_path=os.path.join(self.dir, "claude_limits.json"))
+        app = Flask(__name__)
+        app.register_blueprint(create_claude_blueprint(self.tracker, _claude_cfg(timeout=300)))
+        self.client = app.test_client()
+        now = int(time.time())
+        self.five_hour_reset, self.week_reset = now + 3600, now + 7200
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def _info(self, **kw):
+        return _rate_limit_info(five_hour_reset=self.five_hour_reset, seven_day_reset=self.week_reset, **kw)
+
+    def test_limits_answer_200_before_any_run(self):
+        res = self.client.get("/claude/limits")
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.get_json()["groups"]["claude"]["known"], False)
+        self.assertEqual(res.get_json()["groups"]["claude"]["five_hour_remaining"], 1.0)
+
+    def test_chat_ignores_request_model_caps_timeout_and_teaches_the_tracker(self):
+        out = _claude_stdout(rate_limits=[self._info(five_hour=0.2, seven_day=0.6)])
+        with patch("claude_executor.subprocess.run", return_value=_proc(out, stderr="")) as run:
+            res = self.client.post("/claude/chat", json={"prompt": "p", "model": "Gemini 4 Hydrogen (High)",
+                                                         "effort": "max", "timeout": 600,
+                                                         "json_schema": CLAUDE_SCHEMA})
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.get_json()["model"], "claude-haiku-5-5")
+        self.assertEqual(res.get_json()["structured_output"], {"answer": "pong"})
+        cmd = run.call_args.args[0]
+        self.assertEqual((cmd[cmd.index("--model") + 1], cmd[cmd.index("--effort") + 1]),
+                         ("claude-haiku-5-5", "medium"))
+        self.assertEqual(run.call_args.kwargs["timeout"], 300)
+        group = self.client.get("/claude/limits").get_json()["groups"]["claude"]
+        self.assertTrue(group["known"])
+        self.assertAlmostEqual(group["five_hour_remaining"], 0.8)
+        self.assertAlmostEqual(group["weekly_remaining"], 0.4)
+        # The answer passes the router's check of a json_schema answer.
+        from jsonschema import Draft202012Validator
+        self.assertEqual(structured_output_refusal(res.get_data(), Draft202012Validator(CLAUDE_SCHEMA)),
+                         ("SUCCESS", None))
+
+    def test_bad_requests_are_400(self):
+        self.assertEqual(self.client.post("/claude/chat", data="x").status_code, 400)
+        self.assertEqual(self.client.post("/claude/chat", json={"prompt": " "}).status_code, 400)
+
+    def test_usage_limit_refusal_carries_reset_the_router_understands(self):
+        out = _claude_stdout(is_error=True, result="You've hit your limit", structured_output=None,
+                             rate_limits=[self._info(seven_day=1.0, seven_day_status="rejected")])
+        with patch("claude_executor.subprocess.run", return_value=_proc(out, returncode=1, stderr="")):
+            res = self.client.post("/claude/chat", json={"prompt": "p", "json_schema": CLAUDE_SCHEMA})
+        self.assertEqual(res.status_code, 429)
+        self.assertIn("RESOURCE_EXHAUSTED: claude usage limit reached", res.get_json()["error"])
+        seconds, named = quota_exhaustion(res.get_data(as_text=True))
+        self.assertTrue(named)
+        self.assertTrue(7100 <= seconds <= 7200, seconds)
+        group = self.client.get("/claude/limits").get_json()["groups"]["claude"]
+        self.assertTrue(group["limit_reached"])
+        self.assertEqual(group["weekly_remaining"], 0.0)
+
+    def test_failures_keep_the_codex_statuses_and_body_shape(self):
+        import subprocess as sp
+        cases = (
+            (dict(return_value=_proc(_claude_stdout(is_error=True, result="auth failed", structured_output=None),
+                                     returncode=1, stderr="")), 502),
+            (dict(return_value=_proc("", returncode=2, stderr="boom")), 502),
+            (dict(side_effect=sp.TimeoutExpired(cmd="claude", timeout=5)), 504),
+            (dict(side_effect=OSError("no such binary")), 500),
+        )
+        for run_kwargs, status in cases:
+            with patch("claude_executor.subprocess.run", **run_kwargs):
+                res = self.client.post("/claude/chat", json={"prompt": "p"})
+            self.assertEqual(res.status_code, status)
+            self.assertEqual(set(res.get_json()), {"error", "details"})
+
+    def test_failed_run_updates_the_tracker_too(self):
+        out = _claude_stdout(is_error=True, result="auth failed", structured_output=None,
+                             rate_limits=[self._info(five_hour=0.5)])
+        with patch("claude_executor.subprocess.run", return_value=_proc(out, returncode=1, stderr="")):
+            self.client.post("/claude/chat", json={"prompt": "p"})
+        self.assertAlmostEqual(self.tracker.claude_group()["five_hour_remaining"], 0.5)
+
+
+class TestClaudeConfig(unittest.TestCase):
+    BASE = TestCodexConfig.BASE
+    CLAUDE = {"enabled": True, "model": "claude-haiku-5-5", "effort": "medium", "timeout": 600}
+
+    def _validate(self, **extra):
+        data = dict(self.BASE, **extra)
+        with patch("config.resolve_agy_binary", return_value="/usr/bin/agy"), \
+                patch("config.resolve_codex_binary", return_value="/usr/bin/codex"), \
+                patch("config.resolve_claude_binary", return_value="/usr/bin/claude"):
+            return validate_config_data(data)
+
+    def _errors(self, **extra):
+        return [m for lvl, m in self._validate(**extra) if lvl == "ERROR"]
+
+    def _load(self, data):
+        import yaml
+        with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as f:
+            yaml.safe_dump(data, f)
+            path = f.name
+        try:
+            with patch("config.resolve_agy_binary", return_value="/usr/bin/agy"), \
+                    patch("config.resolve_codex_binary", return_value="/usr/bin/codex"), \
+                    patch("config.resolve_claude_binary", return_value="/usr/bin/claude"):
+                return load_config(path)
+        finally:
+            os.remove(path)
+
+    def test_valid_claude_section(self):
+        self.assertEqual(self._errors(claude=self.CLAUDE), [])
+
+    def test_every_claude_key_is_required(self):
+        for key in ("model", "effort", "timeout"):
+            section = {k: v for k, v in self.CLAUDE.items() if k != key}
+            self.assertTrue(any(f"'claude.{key}'" in e for e in self._errors(claude=section)), key)
+
+    def test_invalid_claude_values(self):
+        for key, bad in (("effort", "extreme"), ("timeout", 0), ("timeout", 99999), ("timeout", True),
+                         ("model", "  "), ("enabled", "maybe")):
+            self.assertTrue(self._errors(claude=dict(self.CLAUDE, **{key: bad})), (key, bad))
+        self.assertTrue(self._errors(claude="yes"))
+
+    def test_every_documented_effort_is_accepted(self):
+        for effort in ("low", "medium", "high", "xhigh", "max"):
+            self.assertEqual(self._errors(claude=dict(self.CLAUDE, effort=effort)), [], effort)
+
+    def test_claude_needs_worker_mode_and_binary(self):
+        data = dict(self.BASE, is_worker=False, workers=[{"host": "w1.example.com", "user": "u", "password": "p"}],
+                    claude=self.CLAUDE)
+        with patch("config.resolve_claude_binary", return_value=None):
+            errors = [m for lvl, m in validate_config_data(data) if lvl == "ERROR"]
+        self.assertTrue(any("is_worker" in e for e in errors))
+        self.assertTrue(any("claude CLI was not found" in e for e in errors))
+
+    def test_absent_or_disabled_section_is_off_and_silent(self):
+        self.assertIsNone(self._load(dict(self.BASE)).claude)
+        self.assertIsNone(self._load(dict(self.BASE, claude={"enabled": False})).claude)
+        self.assertFalse(any("laude" in m for _, m in self._validate()))
+
+    def test_hybrid_with_claude_offers_local_claude(self):
+        cfg = self._load(dict(self.BASE, codex=TestCodexConfig.CODEX, claude=self.CLAUDE,
+                              workers=[{"host": "w1.example.com", "user": "u", "password": "p"},
+                                       {"host": "w1.example.com", "user": "u", "password": "p",
+                                        "backend": "claude"}]))
+        self.assertEqual([w.name for w in cfg.workers],
+                         ["local", "local-codex", "local-claude", "w1.example.com", "claude@w1.example.com"])
+        local_claude = cfg.workers[2]
+        self.assertEqual(local_claude.backend, "claude")
+        self.assertEqual(local_claude.chat_url, "http://127.0.0.1:8799/claude/chat")
+        self.assertEqual(local_claude.limits_url, "http://127.0.0.1:8799/claude/limits")
+        self.assertEqual((local_claude.user, local_claude.password), ("selfuser", "selfpass"))
+        self.assertEqual(cfg.workers[4].limits_url, "https://w1.example.com/claude/limits")
+        self.assertEqual((cfg.claude.binary, cfg.claude.model, cfg.claude.effort, cfg.claude.timeout),
+                         ("/usr/bin/claude", "claude-haiku-5-5", "medium", 600))
+        self.assertFalse(cfg.rotation)
+
+    def test_claude_worker_is_allowed_in_both_modes(self):
+        w = {"host": "w1.example.com", "user": "u", "password": "p"}
+        for mode in ({}, {"rotation": {"enabled": True}}):
+            self.assertEqual(self._errors(claude=self.CLAUDE, **mode), [])
+            self.assertEqual(self._errors(workers=[dict(w, backend="claude")], **mode), [])
+
+    def test_router_polls_claude_endpoint_and_ranks_by_claude_quota(self):
+        target = WorkerTarget("local-claude", "u", "p", url="http://127.0.0.1:8799", backend="claude")
+        resp = MagicMock(status_code=200)
+        resp.json.return_value = {"groups": {"claude": {"weekly_remaining": 0.12, "five_hour_remaining": 0.89}}}
+        with patch("requests.get", return_value=resp) as get:
+            st = poll_worker_limits(target)
+        self.assertEqual(get.call_args.args[0], "http://127.0.0.1:8799/claude/limits")
+        self.assertEqual(st.quota("gemini"), (0.12, 0.89))
+        self.assertEqual(st.quota("claude_gpt"), (0.12, 0.89))
+        self.assertEqual(select_best_workers([st], "gemini")[0][1], 0.89)
+        self.assertEqual(st.to_dict(), {"host": "local-claude", "backend": "claude", "online": True,
+                                        "status_code": 200, "error": None,
+                                        "quotas": {"claude": {"weekly_remaining": 0.12, "five_hour_remaining": 0.89}}})
+        st.claude_weekly = 0.0
+        self.assertEqual(select_best_workers([st], "gemini"), [])
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Rotation mode: one ring over all workers
+# ---------------------------------------------------------------------------------------------------------------
+
+from router import ROTATION_ATTEMPTS, WorkerRotation  # noqa: E402
+
+
+class _RotationHarness:
+    """The hybrid node's own agy L, Codex C and Claude K, then two remote agy workers G1 and G2, in the order
+    load_config gives them, behind a router in rotation mode."""
+
+    AUTH = {"Authorization": "Basic " + base64.b64encode(b"admin:adminpass").decode("ascii")}
+    RING = ["L", "C", "K", "G1", "G2"]
+
+    def setUp(self):
+        self.local = WorkerTarget("local", "u", "p", url="http://127.0.0.1:8799")
         self.c = WorkerTarget("local-codex", "u", "p", url="http://127.0.0.1:8799", backend="codex")
-        self.label = {w.name: f"G{i}" for i, w in enumerate(self.g, 1)}
-        self.label.update({"local-codex": "C", "openai-fallback": "F"})
-        self.by_url = {w.chat_url: w.name for w in self.g + [self.c]}
-        self.quota = {w.name: 0.9 for w in self.g + [self.c]}
+        self.k = WorkerTarget("local-claude", "u", "p", url="http://127.0.0.1:8799", backend="claude")
+        self.g = [WorkerTarget(f"g{i}.example.com", "u", "p") for i in (1, 2)]
+        self.workers = [self.local, self.c, self.k] + self.g
+        self.label = {"local": "L", "local-codex": "C", "local-claude": "K", "g1.example.com": "G1",
+                      "g2.example.com": "G2", "openai-fallback": "F"}
+        self.by_url = {w.chat_url: w.name for w in self.workers}
+        self.quota = {w.name: 0.9 for w in self.workers}
         self.offline = set()
         self.refusing = {}  # worker name -> (HTTP status, body)
         self.posted = []
+        self.bodies = []
         self.now = 1_800_000_000.0
 
-    def _app(self, every=2, fallback=True, workers=None, interleave=True):
+    def _app(self, rotation=True, fallback=True, workers=None):
         from app import create_app
         cfg = AppConfig(
             is_worker=False, is_router=True, port=8799, user="admin", password="adminpass",
-            default_model="Gemini 4 Hydrogen (High)", workers=workers or self.g + [self.c],
-            fallback=FallbackConfig(api_key="sk-test") if fallback else None,
-            interleave=InterleaveConfig(codex_every=every) if interleave else None,
+            default_model="Gemini 4 Hydrogen (High)", workers=workers or self.workers,
+            fallback=FallbackConfig(api_key="sk-test") if fallback else None, rotation=rotation,
         )
         app = create_app(cfg)
         app.blueprints["router"].refusal_cooldown.clock = lambda: self.now
@@ -2737,11 +3280,14 @@ class _InterleaveHarness:
         q = self.quota[w.name]
         if w.backend == "codex":
             return WorkerStatus(target=w, is_online=True, status_code=200, codex_weekly=1.0, codex_5h=q)
+        if w.backend == "claude":
+            return WorkerStatus(target=w, is_online=True, status_code=200, claude_weekly=1.0, claude_5h=q)
         return WorkerStatus(target=w, is_online=True, status_code=200, gemini_weekly=1.0, gemini_5h=q)
 
     def _post(self, url, **kwargs):
         name = self.by_url[url]
         self.posted.append(self.label[name])
+        self.bodies.append(kwargs.get("json"))
         m = MagicMock()
         if name in self.refusing:
             m.status_code, m.text = self.refusing[name]
@@ -2751,211 +3297,229 @@ class _InterleaveHarness:
             m.headers = {"Content-Type": "application/json"}
         return m
 
-    def _calls(self, app, n):
+    def _responses(self, app, n, **body):
         out = []
         with patch("router.poll_worker_limits", side_effect=self._status), \
                 patch("requests.post", side_effect=self._post), \
                 patch("router.call_openai_fallback",
                       return_value={"status": "SUCCESS", "response": "fb", "source": "openai-fallback"}):
             for _ in range(n):
-                res = app.test_client().post("/router/chat", json={"prompt": "test"}, headers=self.AUTH)
-                out.append(self.label[res.headers.get("X-Routed-Worker")])
+                out.append(app.test_client().post("/router/chat", json=dict({"prompt": "test"}, **body),
+                                                  headers=self.AUTH))
         return out
 
+    def _calls(self, app, n, **body):
+        return [self.label[res.headers.get("X-Routed-Worker")] for res in self._responses(app, n, **body)]
 
-class TestInterleaveOrder(_InterleaveHarness, unittest.TestCase):
-    def test_strict_alternation_round_robin(self):
-        self.assertEqual(self._calls(self._app(), 12),
-                         ["G1", "C", "G2", "C", "G3", "C", "G4", "C", "G5", "C", "G1", "C"])
+    def _only(self, *names):
+        for name in self.quota:
+            if name not in names:
+                self.quota[name] = 0.0
 
-    def test_codex_every_three(self):
-        self.assertEqual(self._calls(self._app(every=3), 9), ["G1", "G2", "C", "G3", "G4", "C", "G5", "G1", "C"])
 
-    def test_codex_answer_headers(self):
-        app = self._app()
-        with patch("router.poll_worker_limits", side_effect=self._status), \
-                patch("requests.post", side_effect=self._post):
-            app.test_client().post("/router/chat", json={"prompt": "x"}, headers=self.AUTH)
-            res = app.test_client().post("/router/chat", json={"prompt": "x"}, headers=self.AUTH)
-        self.assertEqual(res.headers["X-Routed-Worker"], "local-codex")
-        self.assertEqual(res.headers["X-Routed-Model-Group"], "codex")
+class TestRotationOrder(_RotationHarness, unittest.TestCase):
+    def test_strict_ring_order_over_mixed_backends(self):
+        self.assertEqual(self._calls(self._app(), 12), self.RING + self.RING + ["L", "C"])
+        self.assertEqual(self.posted, self.RING + self.RING + ["L", "C"])
 
-    def test_dead_gemini_node_drops_out_without_a_gap(self):
-        """Case 1: G2 exhausted, in cooldown or offline: never called, the rotation closes up."""
-        for make_dead in (lambda: self.quota.__setitem__("g2.example.com", 0.0),
-                          lambda: self.offline.add("g2.example.com")):
+    def test_answer_headers_name_the_backend_group(self):
+        responses = self._responses(self._app(), 3)
+        self.assertEqual([(r.headers["X-Routed-Worker"], r.headers["X-Routed-Model-Group"]) for r in responses],
+                         [("local", "gemini"), ("local-codex", "codex"), ("local-claude", "claude")])
+        self.assertEqual(responses[0].headers["X-Routed-5h-Remaining"], "0.9000")
+
+    def test_worker_without_quota_offline_or_in_cooldown_is_skipped(self):
+        """However Claude drops out, the ring closes up over the other four and Claude gets no call."""
+        def cooled(app):
+            app.blueprints["router"].refusal_cooldown.record("local-claude", "HTTP 502: blocked")
+
+        for make_dead in (lambda app: self.quota.__setitem__("local-claude", 0.0),
+                          lambda app: self.offline.add("local-claude"),
+                          cooled):
             self.setUp()
-            make_dead()
-            self.assertEqual(self._calls(self._app(), 10), ["G1", "C", "G3", "C", "G4", "C", "G5", "C", "G1", "C"])
-            self.assertNotIn("G2", self.posted)
-        self.setUp()
-        app = self._app()
-        app.blueprints["router"].refusal_cooldown.record("g2.example.com", "HTTP 502: blocked")
-        self.assertEqual(self._calls(app, 4), ["G1", "C", "G3", "C"])
-        self.assertNotIn("G2", self.posted)
+            app = self._app()
+            make_dead(app)
+            self.assertEqual(self._calls(app, 9), ["L", "C", "G1", "G2", "L", "C", "G1", "G2", "L"])
+            self.assertNotIn("K", self.posted)
 
-    def test_node_back_rejoins_at_natural_position_without_burst(self):
-        """Case 2: G2 back after an outage gets its turn after G1 and then once per cycle."""
+    def test_worker_back_takes_its_own_place_without_burst(self):
+        """Claude is out while the pointer passes it, and back before the next pass: it is served at its own
+        place of the ring, once per pass."""
         app = self._app()
-        self.quota["g2.example.com"] = 0.0
-        self.assertEqual(self._calls(app, 4), ["G1", "C", "G3", "C"])
-        self.quota["g2.example.com"] = 0.9
-        later = self._calls(app, 20)
-        self.assertEqual(later[:8], ["G4", "C", "G5", "C", "G1", "C", "G2", "C"])
-        self.assertEqual(later.count("G2"), 2)
+        self.quota["local-claude"] = 0.0
+        self.assertEqual(self._calls(app, 3), ["L", "C", "G1"])
+        self.quota["local-claude"] = 0.9
+        later = self._calls(app, 11)
+        self.assertEqual(later, ["G2", "L", "C", "K", "G1", "G2", "L", "C", "K", "G1", "G2"])
+        self.assertEqual(later.count("K"), 2)
 
-    def test_codex_exhausted_pauses_alternation_and_resumes(self):
-        """Case 3: no Codex: all calls round-robin over Gemini; Codex back: alternation resumes by itself."""
+    def test_cooldown_ends_and_the_worker_is_back(self):
         app = self._app()
-        self.quota["local-codex"] = 0.0
-        self.assertEqual(self._calls(app, 6), ["G1", "G2", "G3", "G4", "G5", "G1"])
-        self.quota["local-codex"] = 0.9
-        self.assertEqual(self._calls(app, 4), ["G2", "C", "G3", "C"])
+        app.blueprints["router"].refusal_cooldown.record("local-codex", "HTTP 502: blocked")
+        self.assertEqual(self._calls(app, 4), ["L", "K", "G1", "G2"])
+        self.now += 15 * 60 + 1
+        self.assertEqual(self._calls(app, 3), ["L", "C", "K"])
 
-    def test_all_gemini_exhausted_goes_to_codex_within_cap(self):
-        """Case 4: no Gemini: every call to Codex; Codex at its cap for the whole wait, or exhausted: fallback."""
-        for name in self.quota:
-            if name != "local-codex":
-                self.quota[name] = 0.0
-        self.c.max_inflight = 2
-        app = self._app()
-        self.assertEqual(self._calls(app, 4), ["C", "C", "C", "C"])
-        app.blueprints["router"].slot_wait_seconds = 0.05
-        app.blueprints["router"].worker_load.inflight["local-codex"] = 2
-        self.posted.clear()
-        self.assertEqual(self._calls(app, 2), ["F", "F"])
-        self.assertEqual(self.posted, [])
-        app.blueprints["router"].worker_load.inflight["local-codex"] = 0
-        self.quota["local-codex"] = 0.0
-        self.assertEqual(self._calls(app, 1), ["F"])
-
-    def test_codex_at_cap_is_waited_for_not_sent_to_fallback(self):
-        """No Gemini and Codex at its cap: the call waits for a slot and goes to Codex when one frees."""
-        for name in self.quota:
-            if name != "local-codex":
-                self.quota[name] = 0.0
-        self.c.max_inflight = 2
-        app = self._app()
-        load = app.blueprints["router"].worker_load
-        rotation = app.blueprints["router"].interleave_rotation
-        load.inflight["local-codex"] = 2
-        calls_before = rotation.calls
-        threading.Timer(0.2, load.release, args=("local-codex",)).start()
-        started = time.monotonic()
-        self.assertEqual(self._calls(app, 1), ["C"])
-        self.assertGreaterEqual(time.monotonic() - started, 0.15)
-        self.assertEqual(self.posted, ["C"])
-        # The waiting call took one turn, when the slot freed, and gave its own slot back.
-        self.assertEqual(rotation.calls, calls_before + 1)
-        self.assertEqual(load.inflight["local-codex"], 1)
-
-    def test_retry_after_refusal_waits_for_codex_slot(self):
-        """The turn's worker refuses and the only other worker is Codex at its cap: the retry waits for it."""
-        for name in self.quota:
-            if name not in ("local-codex", "g1.example.com"):
-                self.quota[name] = 0.0
-        self.refusing["g1.example.com"] = (502, "boom")
-        self.c.max_inflight = 1
-        app = self._app()
-        load = app.blueprints["router"].worker_load
-        load.inflight["local-codex"] = 1
-        threading.Timer(0.2, load.release, args=("local-codex",)).start()
-        self.assertEqual(self._calls(app, 1), ["C"])
-        self.assertEqual(self.posted, ["G1", "C"])
-
-    def test_no_eligible_worker_does_not_wait(self):
-        """Nobody has quota: straight to the fallback, the slot wait is for busy workers only."""
-        for name in self.quota:
-            self.quota[name] = 0.0
-        app = self._app()
-        started = time.monotonic()
-        self.assertEqual(self._calls(app, 1), ["F"])
-        self.assertLess(time.monotonic() - started, 5)
-
-    def test_turn_node_at_cap_takes_next_in_group_then_other_group(self):
-        """Case 5: G2 at its cap: G3 takes the turn; G2 keeps its place in the next cycle."""
-        self.g[1].max_inflight = 1
-        app = self._app()
-        load = app.blueprints["router"].worker_load
-        load.inflight["g2.example.com"] = 1
-        self.assertEqual(self._calls(app, 4), ["G1", "C", "G3", "C"])
-        load.inflight["g2.example.com"] = 0
-        self.assertEqual(self._calls(app, 8), ["G4", "C", "G5", "C", "G1", "C", "G2", "C"])
-        # The whole agy group at its cap: its turn goes to Codex, the pointer stays usable.
-        for w in self.g:
-            w.max_inflight = 1
-            load.inflight[w.name] = 1
-        self.assertEqual(self._calls(app, 2), ["C", "C"])
-        for w in self.g:
-            load.inflight[w.name] = 0
-        self.assertEqual(self._calls(app, 2), ["G3", "C"])
-
-    def test_refusal_retries_once_on_next_in_order_then_fallback(self):
-        """Case 6: the picked node refuses: it is left out as today, the call retries once, then fallback."""
-        self.refusing["g1.example.com"] = (502, '{"error": "agy failed", "details": {"stderr": "Eligibility check failed"}}')
-        app = self._app()
-        self.assertEqual(self._calls(app, 1), ["C"])
-        self.assertEqual(self.posted, ["G1", "C"])
-        cooling = [c["host"] for c in app.blueprints["router"].refusal_cooldown.active()]
-        self.assertEqual(cooling, ["g1.example.com"])
-        self.posted.clear()
-        self.assertEqual(self._calls(app, 3), ["G2", "C", "G3"])
-        # Both attempts refuse: fallback after exactly two worker calls.
-        self.refusing["g4.example.com"] = (502, "boom")
-        self.refusing["local-codex"] = (502, "boom")
-        self.posted.clear()
-        self.assertEqual(self._calls(app, 1), ["F"])
-        self.assertEqual(self.posted, ["C", "G4"])
-
-    def test_quota_found_by_failed_call_resorts_rotation(self):
-        """Case 7: a 429 RESOURCE_EXHAUSTED keeps the node out until its reset; next calls skip it at once."""
+    def test_codex_429_with_reset_keeps_it_out_until_the_reset(self):
         self.refusing["local-codex"] = (429, '{"error": "RESOURCE_EXHAUSTED: codex usage limit reached: You\'ve '
                                              'hit your usage limit. Resets in 7200s."}')
         app = self._app()
-        self.assertEqual(self._calls(app, 2), ["G1", "G2"])
-        self.assertEqual(self.posted, ["G1", "C", "G2"])
+        self.assertEqual(self._calls(app, 2), ["L", "K"])
+        self.assertEqual(self.posted, ["L", "C", "K"])
         exhausted = app.blueprints["router"].refusal_cooldown.exhausted()
         self.assertEqual([e["host"] for e in exhausted], ["local-codex"])
-        self.assertEqual(self._calls(app, 4), ["G3", "G4", "G5", "G1"])
+        self.assertEqual(self._calls(app, 5), ["G1", "G2", "L", "K", "G1"])
         self.assertEqual(self.posted.count("C"), 1)
         del self.refusing["local-codex"]
-        self.now += 7201
-        # The retry took a turn of its own, so the codex turns now fall on the other parity.
-        self.assertEqual(self._calls(app, 3), ["C", "G2", "C"])
+        self.now += 7199
+        self.assertEqual(self._calls(app, 2), ["G2", "L"])
+        self.assertEqual(self._calls(app, 1), ["K"])
+        self.now += 2
+        self.assertEqual(self._calls(app, 3), ["G1", "G2", "L"])
+        self.assertEqual(self._calls(app, 2), ["C", "K"])
 
-    def test_restart_starts_from_first_node(self):
-        """Case 9: the rotation lives in memory: a new router process starts at G1 again."""
-        self.assertEqual(self._calls(self._app(), 3), ["G1", "C", "G2"])
-        self.assertEqual(self._calls(self._app(), 3), ["G1", "C", "G2"])
+    def test_claude_429_with_reset_keeps_it_out_until_the_reset(self):
+        self.refusing["local-claude"] = (429, '{"error": "RESOURCE_EXHAUSTED: claude usage limit reached: You\'ve '
+                                              'hit your limit Resets in 3600s.", "details": {}}')
+        app = self._app()
+        self.assertEqual(self._calls(app, 3), ["L", "C", "G1"])
+        self.assertEqual(self.posted, ["L", "C", "K", "G1"])
+        exhausted = app.blueprints["router"].refusal_cooldown.exhausted()
+        self.assertEqual([e["host"] for e in exhausted], ["local-claude"])
+        self.assertEqual(self._calls(app, 4), ["G2", "L", "C", "G1"])
+        self.assertEqual(self.posted.count("K"), 1)
+        del self.refusing["local-claude"]
+        self.now += 3601
+        self.assertEqual(self._calls(app, 4), ["G2", "L", "C", "K"])
+        # A quota exhaustion does not degrade /health.
+        self.assertEqual(app.test_client().get("/health").get_json()["status"], "ok")
 
-    def test_mode_off_keeps_the_old_selection(self):
-        """Interleave off: fewest in flight, then highest 5h quota, as before; no retry after a refusal."""
-        self.quota["g3.example.com"] = 0.99
-        app = self._app(interleave=False, workers=self.g)
-        self.assertEqual(self._calls(app, 3), ["G3", "G3", "G3"])
-        self.assertIsNone(app.blueprints["router"].interleave_rotation)
-        self.refusing["g3.example.com"] = (502, "boom")
+    def test_refusal_goes_to_the_next_worker_second_refusal_to_the_fallback(self):
+        self.assertEqual(ROTATION_ATTEMPTS, 2)
+        self.refusing["local"] = (502, '{"error": "agy failed", "details": {"stderr": "Eligibility check failed"}}')
+        app = self._app()
+        self.assertEqual(self._calls(app, 1), ["C"])
+        self.assertEqual(self.posted, ["L", "C"])
+        cooling = [c["host"] for c in app.blueprints["router"].refusal_cooldown.active()]
+        self.assertEqual(cooling, ["local"])
+        self.posted.clear()
+        # The refused worker is skipped by the next calls at once.
+        self.assertEqual(self._calls(app, 4), ["K", "G1", "G2", "C"])
+        # Two refusals in a row: fallback after exactly two worker calls, the rest of the ring is not tried.
+        self.refusing["local-claude"] = (502, "boom")
+        self.refusing["g1.example.com"] = (502, "boom")
         self.posted.clear()
         self.assertEqual(self._calls(app, 1), ["F"])
-        self.assertEqual(self.posted, ["G3"])
+        self.assertEqual(self.posted, ["K", "G1"])
+        self.posted.clear()
+        self.assertEqual(self._calls(app, 2), ["G2", "C"])
 
-    def test_health_shows_codex_node_like_the_others(self):
-        self.refusing["local-codex"] = (502, "boom")
+    def test_two_refusals_without_fallback_are_502_with_the_last_refusal(self):
+        self.refusing["local"] = (502, "boom")
+        self.refusing["local-codex"] = (503, "busy")
+        res = self._responses(self._app(fallback=False), 1)[0]
+        self.assertEqual(res.status_code, 502)
+        self.assertEqual(res.get_json()["error"], "The worker failed to process the request")
+        self.assertIn("local-codex returned HTTP 503", res.get_json()["worker_error"])
+        self.assertEqual(self.posted, ["L", "C"])
+
+    def test_single_eligible_worker_refuses_then_fallback_after_one_attempt(self):
+        self._only("local-claude")
+        self.refusing["local-claude"] = (502, "boom")
+        self.assertEqual(self._calls(self._app(), 1), ["F"])
+        self.assertEqual(self.posted, ["K"])
+
+    def test_nobody_eligible_goes_to_the_fallback(self):
+        self._only()
+        self.assertEqual(self._calls(self._app(), 2), ["F", "F"])
+        self.assertEqual(self.posted, [])
+
+    def test_nobody_eligible_without_fallback_is_503(self):
+        self._only()
+        res = self._responses(self._app(fallback=False), 1)[0]
+        self.assertEqual(res.status_code, 503)
+        self.assertEqual(res.get_json()["error"], "No available workers with sufficient quota")
+        self.assertEqual(len(res.get_json()["workers_summary"]), 5)
+        self.assertEqual(self.posted, [])
+
+    def test_request_naming_a_model_keeps_the_ring_and_forwards_the_model(self):
+        """A named model changes only which quota of an agy worker counts (here its claude_gpt group, empty);
+        Codex and Claude workers stay in the ring on their own quota and answer with their configured model."""
         app = self._app()
-        self._calls(app, 2)
+        self.assertEqual(self._calls(app, 4, model="Claude Opus 5 (Thinking)"), ["C", "K", "C", "K"])
+        self.assertTrue(all(body["model"] == "Claude Opus 5 (Thinking)" for body in self.bodies))
+        self.posted.clear()
+        self.assertEqual(self._calls(app, 3, model="Gemini 4 Hydrogen (Low)"), ["G1", "G2", "L"])
+
+    def test_restart_starts_from_the_first_worker(self):
+        self.assertEqual(self._calls(self._app(), 3), ["L", "C", "K"])
+        self.assertEqual(self._calls(self._app(), 3), ["L", "C", "K"])
+
+    def test_health_and_status_show_the_mode_and_every_backend(self):
+        self.refusing["local-claude"] = (502, "boom")
+        app = self._app()
+        self._calls(app, 3)
         health = app.test_client().get("/health").get_json()
-        self.assertEqual([c["host"] for c in health["workers_in_cooldown"]], ["local-codex"])
-        self.assertEqual(health["workers_total"], 6)
+        self.assertEqual(health["mode"], "rotation")
+        self.assertEqual([c["host"] for c in health["workers_in_cooldown"]], ["local-claude"])
+        self.assertEqual(health["workers_total"], 5)
+        with patch("router.poll_worker_limits", side_effect=self._status):
+            status = app.test_client().get("/router/status", headers=self.AUTH).get_json()
+        self.assertEqual(status["mode"], "rotation")
+        self.assertEqual(sorted(w.get("backend", "agy") for w in status["workers"]),
+                         ["agy", "agy", "agy", "claude", "codex"])
+
+    def test_mode_off_keeps_the_ordinary_selection(self):
+        """Rotation off: fewest in flight, then highest 5h quota; no retry after a refusal; no mode key.
+        Codex and Claude workers are ranked like any other."""
+        self.quota["g2.example.com"] = 0.99
+        app = self._app(rotation=False)
+        self.assertIsNone(app.blueprints["router"].rotation)
+        self.assertEqual(self._calls(app, 3), ["G2", "G2", "G2"])
+        self.quota["local-claude"] = 1.0
+        self.assertEqual(self._calls(app, 2), ["K", "K"])
+        self.refusing["local-claude"] = (502, "boom")
+        self.posted.clear()
+        self.assertEqual(self._calls(app, 1), ["F"])
+        self.assertEqual(self.posted, ["K"])
+        self.assertNotIn("mode", app.test_client().get("/health").get_json())
+        with patch("router.poll_worker_limits", side_effect=self._status):
+            status = app.test_client().get("/router/status", headers=self.AUTH).get_json()
+        self.assertNotIn("mode", status)
 
 
-class TestInterleaveConcurrency(unittest.TestCase):
+class TestRotationConcurrency(_RotationHarness, unittest.TestCase):
+    def test_ring_skips_and_keeps_places(self):
+        ring = WorkerRotation(self.workers)
+        self.assertEqual(ring.names, ["local", "local-codex", "local-claude", "g1.example.com", "g2.example.com"])
+        busy = {"local-codex"}
+        picks = [ring.next_worker(lambda n: n not in busy) for _ in range(5)]
+        self.assertEqual(picks, ["local", "local-claude", "g1.example.com", "g2.example.com", "local"])
+        busy.clear()
+        self.assertEqual(ring.next_worker(lambda n: True), "local-codex")
+        pointer = ring.pointer
+        self.assertIsNone(ring.next_worker(lambda n: False))
+        self.assertEqual(ring.pointer, pointer)
+        self.assertIsNone(WorkerRotation([]).next_worker(lambda n: True))
+
+    def test_acquire_rotated_excludes_and_counts_in_flight(self):
+        ranked = [(self._status(w), 0.9) for w in self.workers]
+        load, ring = WorkerLoad(), WorkerRotation(self.workers)
+        first = load.acquire_rotated(ranked, ring)
+        second = load.acquire_rotated(ranked, ring, exclude=("local-codex",))
+        self.assertEqual((first[0].target.name, second[0].target.name), ("local", "local-claude"))
+        self.assertEqual(load.inflight, {"local": 1, "local-claude": 1})
+        self.assertIsNone(load.acquire_rotated(ranked[:1], ring, exclude=("local",)))
+        self.assertIsNone(load.acquire_rotated([], ring))
+        load.release("local")
+        load.release("local-claude")
+        self.assertEqual(load.inflight, {"local": 0, "local-claude": 0})
+
     def test_ten_threads_never_share_a_turn(self):
-        """Case 8: 10 threads x 1000 calls: every turn is taken exactly once, so the shares are exact."""
-        g = [WorkerTarget(f"g{i}.example.com", "u", "p") for i in range(1, 6)]
-        c = WorkerTarget("local-codex", "u", "p", backend="codex")
-        ranked = [(WorkerStatus(target=w, is_online=True), 0.9) for w in g + [c]]
-        load = WorkerLoad()
-        rotation = InterleaveRotation(g + [c], InterleaveConfig(codex_every=2))
+        """10 threads x 1000 calls over the ring of five: every turn is taken exactly once, so the shares are
+        exact."""
+        ranked = [(self._status(w), 0.9) for w in self.workers]
+        load, ring = WorkerLoad(), WorkerRotation(self.workers)
         picks = []
         picks_lock = threading.Lock()
         barrier = threading.Barrier(10)
@@ -2963,14 +3527,14 @@ class TestInterleaveConcurrency(unittest.TestCase):
         def worker():
             barrier.wait()
             for _ in range(1000):
-                item = load.acquire_interleaved(ranked, rotation)
+                item = load.acquire_rotated(ranked, ring)
                 name = item[0].target.name
                 with picks_lock:
                     picks.append(name)
                 load.release(name)
 
         import sys
-        # Switch threads as often as possible, so an unlocked read-modify-write of the turn would show.
+        # Switch threads as often as possible, so an unlocked read-modify-write of the pointer would show.
         interval = sys.getswitchinterval()
         sys.setswitchinterval(1e-6)
         try:
@@ -2981,46 +3545,144 @@ class TestInterleaveConcurrency(unittest.TestCase):
                 t.join()
         finally:
             sys.setswitchinterval(interval)
-        self.assertEqual(rotation.calls, 10000)
-        self.assertEqual(picks.count("local-codex"), 5000)
-        for w in g:
-            self.assertEqual(picks.count(w.name), 1000)
+        self.assertEqual(len(picks), 10000)
+        for w in self.workers:
+            self.assertEqual(picks.count(w.name), 2000)
+        self.assertEqual(ring.pointer, 0)
         self.assertTrue(all(v == 0 for v in load.inflight.values()))
 
-    def test_more_callers_than_the_cap_all_get_a_slot(self):
-        """8 threads against a Codex capped at 3 and no agy worker: nobody is turned away, the cap holds."""
-        c = WorkerTarget("local-codex", "u", "p", backend="codex", max_inflight=3)
-        ranked = [(WorkerStatus(target=c, is_online=True), 0.9)]
-        load = WorkerLoad()
-        rotation = InterleaveRotation([c], InterleaveConfig(codex_every=2))
-        seen = {"now": 0, "max": 0, "turned_away": 0, "served": 0}
-        seen_lock = threading.Lock()
+    def test_eight_simultaneous_callers_all_go_to_the_one_eligible_worker_at_once(self):
+        """Nothing is capped and nobody waits: with one eligible worker, 8 concurrent calls are all in flight on
+        it together (the worker's answer is held until all 8 have arrived), and the count returns to 0."""
+        self._only("local-codex")
+        app = self._app()
+        load = app.blueprints["router"].worker_load
+        seen = {"inflight": []}
+        # The action runs once, when the 8th call has arrived and before any of them is let go.
+        together = threading.Barrier(8, action=lambda: seen["inflight"].append(load.inflight["local-codex"]))
+        answered = []
+        answered_lock = threading.Lock()
 
-        def worker():
-            for _ in range(50):
-                item = load.acquire_interleaved(ranked, rotation, wait_until=time.monotonic() + 30)
-                with seen_lock:
-                    if item is None:
-                        seen["turned_away"] += 1
-                        continue
-                    seen["now"] += 1
-                    seen["max"] = max(seen["max"], seen["now"])
-                time.sleep(0.001)
-                with seen_lock:
-                    seen["now"] -= 1
-                    seen["served"] += 1
-                load.release("local-codex")
+        def post(url, **kwargs):
+            together.wait(timeout=20)  # broken unless all 8 calls are inside the worker at the same time
+            return self._post(url, **kwargs)
 
-        threads = [threading.Thread(target=worker) for _ in range(8)]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join()
-        self.assertEqual(seen["turned_away"], 0)
-        self.assertEqual(seen["served"], 400)
-        self.assertEqual(seen["max"], 3)
-        self.assertEqual(rotation.calls, 400)
+        def caller():
+            res = app.test_client().post("/router/chat", json={"prompt": "test"}, headers=self.AUTH)
+            with answered_lock:
+                answered.append((res.status_code, res.headers.get("X-Routed-Worker")))
+
+        with patch("router.poll_worker_limits", side_effect=self._status), \
+                patch("requests.post", side_effect=post), \
+                patch("router.call_openai_fallback", side_effect=AssertionError("fallback must not be called")):
+            threads = [threading.Thread(target=caller) for _ in range(8)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        self.assertEqual(answered, [(200, "local-codex")] * 8)
+        self.assertEqual(seen["inflight"], [8])
         self.assertEqual(load.inflight["local-codex"], 0)
+
+
+class TestRotationConfig(unittest.TestCase):
+    BASE = TestCodexConfig.BASE
+    WORKER = {"host": "w1.example.com", "user": "u", "password": "p"}
+    REMOVED = "removed in favour of 'rotation'"
+
+    def _validate(self, **extra):
+        data = dict(self.BASE, **extra)
+        with patch("config.resolve_agy_binary", return_value="/usr/bin/agy"), \
+                patch("config.resolve_codex_binary", return_value="/usr/bin/codex"), \
+                patch("config.resolve_claude_binary", return_value="/usr/bin/claude"):
+            return validate_config_data(data)
+
+    def _errors(self, **extra):
+        return [m for lvl, m in self._validate(**extra) if lvl == "ERROR"]
+
+    def _load(self, data):
+        import yaml
+        with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as f:
+            yaml.safe_dump(data, f)
+            path = f.name
+        try:
+            with patch("config.resolve_agy_binary", return_value="/usr/bin/agy"), \
+                    patch("config.resolve_codex_binary", return_value="/usr/bin/codex"), \
+                    patch("config.resolve_claude_binary", return_value="/usr/bin/claude"):
+                return load_config(path)
+        finally:
+            os.remove(path)
+
+    def test_rotation_on(self):
+        results = self._validate(rotation={"enabled": True})
+        self.assertEqual([m for lvl, m in results if lvl == "ERROR"], [])
+        self.assertIn(("OK", "Rotation mode: on, every call takes the next worker of one ring over all workers."),
+                      results)
+
+    def test_rotation_absent_or_disabled_is_off(self):
+        self.assertIn(("OK", "Rotation mode: off (no 'rotation' section)."), self._validate())
+        self.assertIn(("OK", "Rotation mode: explicitly off (enabled: false)."),
+                      self._validate(rotation={"enabled": False}))
+        self.assertFalse(self._load(dict(self.BASE)).rotation)
+        self.assertFalse(self._load(dict(self.BASE, rotation={"enabled": False})).rotation)
+        # A worker-only node says nothing about a mode it cannot have.
+        self.assertFalse(any("Rotation" in m for _, m in self._validate(is_router=False)))
+
+    def test_rotation_validated(self):
+        self.assertTrue(any("'rotation' must be a dictionary" in e for e in self._errors(rotation=True)))
+        self.assertTrue(any("'rotation.enabled' must be true/false" in e
+                            for e in self._errors(rotation={"enabled": "x"})))
+        self.assertTrue(any("'rotation.enabled' must be true/false" in e for e in self._errors(rotation={})))
+        errors = self._errors(is_router=False, rotation={"enabled": True})
+        self.assertTrue(any("'rotation' is enabled but 'is_router' is false" in e for e in errors))
+
+    def test_hybrid_ring_order_is_local_targets_first(self):
+        cfg = self._load(dict(self.BASE, codex=TestCodexConfig.CODEX, claude=TestClaudeConfig.CLAUDE,
+                              rotation={"enabled": True},
+                              workers=[self.WORKER, dict(self.WORKER, backend="claude"),
+                                       dict(self.WORKER, host="w2.example.com", backend="codex")]))
+        self.assertTrue(cfg.rotation)
+        self.assertEqual(WorkerRotation(cfg.workers).names,
+                         ["local", "local-codex", "local-claude", "w1.example.com", "claude@w1.example.com",
+                          "codex@w2.example.com"])
+        self.assertFalse(hasattr(cfg.workers[0], "max_inflight"))
+
+    def test_every_removed_key_is_an_error_naming_it(self):
+        cases = (
+            (dict(interleave={"enabled": True, "codex_every": 2}), "'interleave' was"),
+            (dict(interleave={"enabled": False}), "'interleave' was"),
+            (dict(priority={"enabled": True, "order": ["gemini", "codex"]}), "'priority' was"),
+            (dict(codex=dict(TestCodexConfig.CODEX, max_inflight=3)), "'codex.max_inflight' was"),
+            (dict(codex={"enabled": False, "max_inflight": 3}), "'codex.max_inflight' was"),
+            (dict(claude=dict(TestClaudeConfig.CLAUDE, max_inflight=2)), "'claude.max_inflight' was"),
+            (dict(workers=[self.WORKER, dict(self.WORKER, backend="codex", max_inflight=3)]),
+             "Worker #2 'max_inflight' was"),
+        )
+        for extra, named in cases:
+            for mode in ({}, {"rotation": {"enabled": True}}):
+                errors = self._errors(**extra, **mode)
+                self.assertEqual(len(errors), 1, (extra, errors))
+                self.assertIn(named, errors[0])
+                self.assertIn(self.REMOVED, errors[0])
+
+    def test_removed_keys_are_refused_on_a_worker_only_node_too(self):
+        errors = self._errors(is_router=False, codex=dict(TestCodexConfig.CODEX, max_inflight=3))
+        self.assertEqual(len(errors), 1)
+        self.assertIn("'codex.max_inflight' was removed", errors[0])
+
+    def test_config_of_the_old_interleave_setup_does_not_load(self):
+        """What production carries today: `interleave` and `codex.max_inflight`. Both are named at once."""
+        data = dict(self.BASE, codex=dict(TestCodexConfig.CODEX, max_inflight=3),
+                    interleave={"enabled": True, "codex_every": 2})
+        with self.assertRaises(ValueError) as ctx:
+            self._load(data)
+        message = str(ctx.exception)
+        self.assertIn("'interleave' was removed in favour of 'rotation'", message)
+        self.assertIn("'codex.max_inflight' was removed in favour of 'rotation'", message)
+        # The same file with the two keys taken out and rotation set loads.
+        cfg = self._load(dict(self.BASE, codex=TestCodexConfig.CODEX, rotation={"enabled": True}))
+        self.assertEqual([w.name for w in cfg.workers], ["local", "local-codex"])
+        self.assertTrue(cfg.rotation)
 
 
 if __name__ == "__main__":

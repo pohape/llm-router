@@ -10,10 +10,11 @@ from flask import Flask, jsonify
 from alerts import telegram_sender
 from auth import setup_auth
 from config import AppConfig, load_config, resolve_agy_binary
+from claude_limits import ClaudeLimitsTracker
 from codex_limits import CodexLimitsTracker
 from limiter import LimitsTracker
 from router import create_router_blueprint
-from worker import create_codex_blueprint, create_worker_blueprint
+from worker import create_claude_blueprint, create_codex_blueprint, create_worker_blueprint
 
 logging.basicConfig(
     level=logging.INFO,
@@ -38,6 +39,8 @@ def create_app(config: Optional[AppConfig] = None) -> Flask:
             "is_router": cfg.is_router
         }
         if router_bp is not None:
+            if router_bp.rotation is not None:
+                body["mode"] = "rotation"
             # A worker in cooldown after a refusal takes no calls: the router works, with less capacity.
             body["workers_in_cooldown"] = router_bp.refusal_cooldown.active()
             # Workers the background poll could not reach three times in a row, and the poll's own health.
@@ -100,6 +103,14 @@ def create_app(config: Optional[AppConfig] = None) -> Flask:
             logger.info("Codex endpoints mounted (/codex/limits, /codex/chat): model=%s effort=%s",
                         cfg.codex.model, cfg.codex.reasoning_effort)
 
+        # The node's own Claude backend: /claude/limits and /claude/chat. No tracker thread: the limits come
+        # only from the rate-limit event of each run.
+        if cfg.claude is not None:
+            claude_tracker = ClaudeLimitsTracker()
+            app.register_blueprint(create_claude_blueprint(claude_tracker, cfg.claude))
+            logger.info("Claude endpoints mounted (/claude/limits, /claude/chat): model=%s effort=%s",
+                        cfg.claude.model, cfg.claude.effort)
+
     # Register Router mode
     if cfg.is_router:
         if not cfg.default_model:
@@ -110,7 +121,7 @@ def create_app(config: Optional[AppConfig] = None) -> Flask:
             workers=cfg.workers,
             default_model=cfg.default_model,
             fallback_config=cfg.fallback,
-            interleave=cfg.interleave,
+            rotation=cfg.rotation,
             alert_send=telegram_sender(cfg.telegram) if cfg.telegram is not None else None,
         )
         app.register_blueprint(router_bp)
