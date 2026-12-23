@@ -4514,3 +4514,236 @@ class TestTrackerRestart(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ----------------------------------------------------------------------------------------------------------------
+# Reset probe: a Claude worker that is out for its quota gets one ordinary request per interval, so a limit reset
+# before its recorded time is noticed without a file edit or a restart.
+# ----------------------------------------------------------------------------------------------------------------
+
+from router import RESET_PROBE_INTERVAL_SECONDS, ResetProbe  # noqa: E402
+
+
+class _ResetProbeHarness(_RotationHarness):
+    """The rotation harness with one clock for the cooldown and the probe, and a Claude worker K whose refusal is
+    the usage-limit answer of /claude/chat."""
+
+    WEEK = 100_000
+    LIMIT = (429, json.dumps({"error": f"RESOURCE_EXHAUSTED: claude usage limit reached: limit. Resets in {WEEK}s.",
+                              "details": {"returncode": 1, "error": "limit"}}))
+
+    def _app(self, **kw):
+        app = super()._app(**kw)
+        app.blueprints["router"].reset_probe.clock = lambda: self.now
+        return app
+
+    def _exhaust(self):
+        """K's tracker says the weekly window is used up and K refuses every call."""
+        self.weekly = {"local-claude": 0.0}
+        self.refusing["local-claude"] = self.LIMIT
+
+    def _recover(self):
+        """The limit was reset on Anthropic's side: K answers, and its tracker learns it only from a run."""
+        del self.refusing["local-claude"]
+        self.recovered = True
+
+    def _status(self, w, timeout=4.0):
+        ws = super()._status(w, timeout)
+        if w.backend == "claude":
+            ws.claude_weekly = getattr(self, "weekly", {}).get(w.name, 1.0)
+        return ws
+
+    def _post(self, url, **kwargs):
+        m = super()._post(url, **kwargs)
+        if self.by_url[url] == "local-claude" and m.status_code == 200 and getattr(self, "recovered", False):
+            self.weekly["local-claude"] = 0.96  # the answered run taught the tracker
+        return m
+
+
+class TestResetProbe(_ResetProbeHarness, unittest.TestCase):
+    def test_probe_is_sent_once_per_interval_while_the_window_is_exhausted(self):
+        app = self._app()
+        self._exhaust()
+        self.assertEqual(self._calls(app, 5), ["L", "C", "G1", "G2", "L"])
+        self.assertNotIn("K", self.posted)  # the interval runs from the first sight of the exhaustion
+        self.now += RESET_PROBE_INTERVAL_SECONDS
+        self.posted.clear()
+        # The first request probes K, is refused and goes on to the ring's next worker; the others skip K.
+        self.assertEqual(self._calls(app, 3), ["C", "G1", "G2"])
+        self.assertEqual(self.posted, ["K", "C", "G1", "G2"])
+        self.now += RESET_PROBE_INTERVAL_SECONDS - 1
+        self.posted.clear()
+        self._calls(app, 2)
+        self.assertNotIn("K", self.posted)
+        self.now += 1
+        self._calls(app, 2)
+        self.assertEqual(self.posted.count("K"), 1)
+
+    def test_answered_probe_restores_the_worker_at_once(self):
+        app = self._app()
+        self._exhaust()
+        self._calls(app, 1)
+        self.now += RESET_PROBE_INTERVAL_SECONDS
+        self._recover()
+        with self.assertLogs("llm-router.router", level="INFO") as logs:
+            # The probe is the answer of the first request; K then takes its turns in the ring as before.
+            self.assertEqual(self._calls(app, 6), ["K", "C", "K", "G1", "G2", "L"])
+        self.assertEqual(sum("answered the probe" in line for line in logs.output), 1)
+        self.assertEqual(sum("a probe for an early quota reset" in line for line in logs.output), 1)
+
+    def test_refused_probe_spends_no_attempt_and_changes_no_record(self):
+        # Mode off: one attempt per call. The refused probe must leave it to the picked worker, not to the paid API.
+        app = self._app(rotation=False)
+        self._exhaust()
+        self._calls(app, 1)
+        self.now += RESET_PROBE_INTERVAL_SECONDS
+        self.posted.clear()
+        with self.assertLogs("llm-router.router", level="INFO") as logs:
+            routed = self._calls(app, 1)
+        self.assertEqual(self.posted[0], "K")
+        self.assertEqual(len(self.posted), 2)
+        self.assertNotEqual(routed, ["F"])
+        self.assertEqual(sum("refused the probe" in line for line in logs.output), 1)
+        health = app.test_client().get("/health").get_json()
+        self.assertEqual(health["workers_exhausted"], [])
+        self.assertEqual(health["workers_in_cooldown"], [])
+        # Inside the interval the next requests skip K.
+        self.posted.clear()
+        self._calls(app, 3)
+        self.assertNotIn("K", self.posted)
+
+    def test_refused_probe_with_no_other_worker_goes_to_the_fallback_as_without_it(self):
+        app = self._app()
+        self._only("local-claude")
+        self._exhaust()
+        self.assertEqual(self._calls(app, 1), ["F"])
+        self.now += RESET_PROBE_INTERVAL_SECONDS
+        self.posted.clear()
+        self.assertEqual(self._calls(app, 2), ["F", "F"])
+        self.assertEqual(self.posted, ["K"])
+
+    def test_probe_of_a_worker_out_until_the_reset_keeps_the_recorded_reset(self):
+        # K's own numbers show quota, but it refused with the usage limit: the router holds it out until the reset.
+        app = self._app()
+        self.refusing["local-claude"] = self.LIMIT
+        self.assertEqual(self._calls(app, 3), ["L", "C", "G1"])  # K refused in its turn, G1 retried
+        client = app.test_client()
+        before = client.get("/health").get_json()["workers_exhausted"]
+        self.assertEqual([c["host"] for c in before], ["local-claude"])
+        self.posted.clear()
+        self._calls(app, 2)
+        self.assertNotIn("K", self.posted)
+        self.now += RESET_PROBE_INTERVAL_SECONDS
+        self._calls(app, 3)
+        self.assertEqual(self.posted.count("K"), 1)
+        # The refused probe neither moved the reset nor added a cooldown.
+        health = client.get("/health").get_json()
+        self.assertEqual(health["workers_exhausted"], before)
+        self.assertEqual(health["workers_in_cooldown"], [])
+        # An answered probe clears the record.
+        self.now += RESET_PROBE_INTERVAL_SECONDS
+        del self.refusing["local-claude"]
+        self.posted.clear()
+        self._calls(app, 1)
+        self.assertEqual(self.posted, ["K"])
+        self.assertEqual(client.get("/health").get_json()["workers_exhausted"], [])
+
+    def test_recorded_reset_time_restores_the_worker_without_a_probe(self):
+        app = self._app()
+        self.refusing["local-claude"] = self.LIMIT
+        self._calls(app, 3)
+        del self.refusing["local-claude"]
+        self.now += self.WEEK
+        with self.assertLogs("llm-router.router", level="INFO") as logs:
+            self.assertIn("K", self._calls(app, 5))
+        self.assertFalse(any("probe" in line for line in logs.output))
+
+    def test_other_backends_are_not_probed(self):
+        app = self._app()
+        self.quota["local-codex"] = 0.0
+        self.quota["g1.example.com"] = 0.0
+        self._calls(app, 1)
+        self.now += RESET_PROBE_INTERVAL_SECONDS
+        self.posted.clear()
+        self._calls(app, 4)
+        self.assertNotIn("C", self.posted)
+        self.assertNotIn("G1", self.posted)
+
+    def test_concurrent_requests_send_one_probe(self):
+        probe = ResetProbe(clock=lambda: self.now)
+        self.assertFalse(probe.due("k"))
+        self.now += RESET_PROBE_INTERVAL_SECONDS
+        results = []
+        threads = [threading.Thread(target=lambda: results.append(probe.due("k"))) for _ in range(16)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(results.count(True), 1)
+        probe.forget("k")
+        self.assertFalse(probe.due("k"))
+
+
+class TestClaudeRunAnswered(unittest.TestCase):
+    """An answered run proves no window refuses: a stale `rejected` record does not outlive it."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="llm-router-test-claude-")
+        self.path = os.path.join(self.dir, "claude_limits.json")
+        self.tracker = ClaudeLimitsTracker(storage_path=self.path, clock=lambda: float(CLAUDE_NOW))
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def test_answered_run_whose_event_lacks_the_rejected_window_restores_it(self):
+        self.tracker.record(_rate_limit_info(seven_day=1.0, seven_day_status="rejected"))
+        self.assertEqual(self.tracker.claude_group()["weekly_remaining"], 0.0)
+        app = Flask(__name__)
+        app.register_blueprint(create_claude_blueprint(self.tracker, _claude_cfg(timeout=300)))
+        five_hour_only = {"status": "allowed", "rateLimitType": "five_hour", "utilization": 0.2,
+                          "resetsAt": CLAUDE_5H_RESET}
+        with patch("claude_executor.subprocess.run",
+                   return_value=_proc(_claude_stdout(rate_limits=[five_hour_only]), stderr="")):
+            res = app.test_client().post("/claude/chat", json={"prompt": "ping"})
+        self.assertEqual(res.status_code, 200)
+        group = self.tracker.claude_group()
+        self.assertFalse(group["limit_reached"])
+        self.assertEqual(group["weekly_remaining"], 1.0)
+        self.assertEqual(group["five_hour_remaining"], 0.8)
+        with open(self.path, encoding="utf-8") as f:
+            self.assertEqual(list(json.load(f)["windows"]), ["five_hour"])
+
+    def test_answered_run_keeps_windows_that_are_not_rejected(self):
+        self.tracker.record(_rate_limit_info())
+        before = self.tracker.get_limits()
+        self.tracker.run_answered()
+        self.assertEqual(self.tracker.get_limits(), before)
+
+
+class TestClaudeLimitsConcurrentWrites(unittest.TestCase):
+    def test_concurrent_records_write_the_file_without_errors(self):
+        directory = tempfile.mkdtemp(prefix="llm-router-test-claude-")
+        self.addCleanup(__import__("shutil").rmtree, directory, True)
+        path = os.path.join(directory, "claude_limits.json")
+        tracker = ClaudeLimitsTracker(storage_path=path, clock=lambda: float(CLAUDE_NOW))
+        start = threading.Barrier(8)
+
+        def run(index):
+            start.wait()
+            for step in range(40):
+                tracker.record(_rate_limit_info(five_hour=(index * 40 + step) / 1000))
+
+        threads = [threading.Thread(target=run, args=(i,)) for i in range(8)]
+        with patch("claude_limits.logger.error") as error:
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        self.assertEqual(error.call_args_list, [])
+        # The file is the last change, whole, and no temp file is left.
+        with open(path, encoding="utf-8") as f:
+            on_disk = json.load(f)
+        self.assertEqual(on_disk["windows"]["five_hour"]["utilization"],
+                         tracker.claude_group()["five_hour_utilization"])
+        self.assertEqual(os.listdir(directory), ["claude_limits.json"])

@@ -174,6 +174,10 @@ def get_model_quota_group(model_name: str) -> str:
     return "claude_gpt"
 
 
+# A worker with this much or less of a window left (weekly or 5h) takes no call.
+QUOTA_EXHAUSTED_BELOW = 0.001
+
+
 def select_best_workers(
     statuses: List[WorkerStatus],
     quota_group: str
@@ -195,7 +199,7 @@ def select_best_workers(
         weekly, five_hour = ws.quota(quota_group)
 
         # Must have non-zero weekly quota remaining
-        if weekly <= 0.001:
+        if weekly <= QUOTA_EXHAUSTED_BELOW:
             logger.info(
                 "Skipping worker %s: weekly quota exhausted (%.2f%%)",
                 ws.target.name, weekly * 100
@@ -204,7 +208,7 @@ def select_best_workers(
 
         # A worker with no 5h quota refuses the call with 429 (agy "Individual quota reached") and the
         # request goes to the paid fallback, though another worker still has quota: skip it.
-        if five_hour <= 0.001:
+        if five_hour <= QUOTA_EXHAUSTED_BELOW:
             logger.info(
                 "Skipping worker %s: 5h quota exhausted (%.2f%%)",
                 ws.target.name, five_hour * 100
@@ -522,6 +526,47 @@ class RefusalCooldown:
         return self._current(exhausted=True)
 
 
+# A Claude worker's limits are learned only from its own runs (claude_limits.py), and an exhausted worker gets no
+# run: a limit reset before its recorded time (23.12.2026: the account owner reset the weekly window by hand, the
+# router kept skipping the worker for over an hour) would go unseen until that time. So while such a worker is out
+# for its quota (a window at 0 remaining, or "out until the reset" after a refusal), one ordinary request per this
+# interval is sent to it first, as a probe. Answered: the worker's tracker has fresh numbers and the worker is back.
+# Refused: the request goes on as if the worker had not been tried, and no record of the worker changes.
+RESET_PROBE_INTERVAL_SECONDS = 30 * 60
+
+# Backends probed. Codex polls its usage (codex_limits.py) and agy's refusal names the reset of a quota nobody can
+# reset by hand; a refusal of theirs is recorded "out until the reset" by the router all the same.
+RESET_PROBE_BACKENDS = (BACKEND_CLAUDE,)
+
+
+class ResetProbe:
+    """When each exhausted worker may next be probed; in memory, per router process.
+
+    The interval runs from the moment the router first sees the worker exhausted (the refusal that taught it has
+    just happened: an immediate probe would only repeat it), then from each probe."""
+
+    def __init__(self, clock: Callable[[], float] = time.time) -> None:
+        self._lock = threading.Lock()
+        self.clock = clock
+        # worker name -> when it was first seen exhausted, or last probed
+        self._last: Dict[str, float] = {}
+
+    def due(self, host: str) -> bool:
+        """Whether this request is the probe of `host`: True once per interval, to one caller."""
+        with self._lock:
+            now = self.clock()
+            last = self._last.get(host)
+            if last is not None and now - last < RESET_PROBE_INTERVAL_SECONDS:
+                return False
+            self._last[host] = now
+            return last is not None
+
+    def forget(self, host: str) -> None:
+        """The worker is not exhausted: its next exhaustion starts a new interval."""
+        with self._lock:
+            self._last.pop(host, None)
+
+
 # The router polls every worker's /limits in the background this often, so /health knows about a worker
 # that is down even when no request arrives.
 WORKER_POLL_INTERVAL_SECONDS = 60
@@ -652,6 +697,8 @@ def create_router_blueprint(
     bp.worker_load = load
     cooldown = RefusalCooldown()
     bp.refusal_cooldown = cooldown
+    reset_probe = ResetProbe()
+    bp.reset_probe = reset_probe
     alerts = RouterAlerts()
     bp.alerts = alerts
     # Lives as long as the process, whatever the mode: its pointer survives every change of its members.
@@ -814,8 +861,25 @@ def create_router_blueprint(
                     "Skipping worker %s: account quota exhausted at %s, out until the reset at %s",
                     c["host"], c["since"], c["until"]
                 )
+        # At most one worker out for its quota is probed by this request (RESET_PROBE_INTERVAL_SECONDS).
+        probe: Optional[WorkerStatus] = None
+        for ws in statuses:
+            name = ws.target.name
+            if ws.target.backend not in RESET_PROBE_BACKENDS or not ws.is_online or name in cooling:
+                continue
+            if name not in exhausted and min(ws.quota(quota_group)) > QUOTA_EXHAUSTED_BELOW:
+                reset_probe.forget(name)
+            elif probe is None and reset_probe.due(name):
+                probe = ws
         cooling.update(exhausted)
         ranked = [item for item in ranked if item[0].target.name not in cooling]
+        if probe is not None:
+            five_hour_rem = probe.quota(quota_group)[1]
+            load.acquire([(probe, five_hour_rem)])
+            flask_resp, _, _ = _attempt(probe, five_hour_rem, body, model, quota_group, timeout_val,
+                                        schema_validator, is_probe=True)
+            if flask_resp is not None:
+                return flask_resp
         if not ranked:
             # No eligible workers — try fallback if configured
             if fallback_config:
@@ -899,19 +963,24 @@ def create_router_blueprint(
         quota_group: str,
         timeout_val: int,
         schema_validator: Optional[Draft202012Validator],
+        is_probe: bool = False,
     ) -> Tuple[Optional[Response], Optional[str], bool]:
         """One call to a worker already counted in flight: (the response to return, None, False) or (None, the
         refusal, whether the worker only said it is switched off by its node's config).
         A refusal puts the worker into cooldown or out until its quota reset, as the refusal says; a switched-off
-        answer does neither."""
+        answer does neither.
+        `is_probe`: the call is a reset probe of a worker that is out for its quota. Its refusal changes no record
+        (the worker stays out exactly as it was); its 2xx answer clears the record like any other."""
         target = worker_status.target
         own_model = target.backend in (BACKEND_CODEX, BACKEND_CLAUDE)
         routed_group = target.backend if own_model else quota_group
         chat_url = target.chat_url
         logger.info(
-            "Routing request (model=%s, group=%s) to %s (5h quota: %.1f%%)",
+            "Routing request (model=%s, group=%s) to %s (5h quota: %.1f%%)%s",
             f"the node's {target.backend}.model" if own_model else model, routed_group, target.name,
-            five_hour_rem * 100
+            five_hour_rem * 100,
+            f": a probe for an early quota reset, one per {RESET_PROBE_INTERVAL_SECONDS} s while it is out"
+            if is_probe else ""
         )
 
         # Why the worker goes into cooldown (None = it does not).
@@ -919,6 +988,8 @@ def create_router_blueprint(
         # (seconds until the account quota resets, whether the refusal named it) when the refusal says so.
         exhaustion: Optional[Tuple[int, bool]] = None
         switched_off = False
+        # The worker ran the call (HTTP 2xx), whatever the answer is worth.
+        answered = False
         try:
             resp = requests.post(
                 chat_url,
@@ -947,8 +1018,12 @@ def create_router_blueprint(
                 refusal = None
                 if 200 <= resp.status_code < 300:
                     # The worker ran the call: whatever the answer is worth, it is not blocked.
+                    answered = True
                     cooldown.clear(target.name)
                     alerts.worker_answered(target.name)
+                    if is_probe:
+                        logger.info("Worker %s answered the probe: its quota was reset early, it is back in "
+                                    "selection", target.name)
                 response_data = resp.content
                 if schema_validator is not None and 200 <= resp.status_code < 300:
                     worker_status_word, reason = structured_output_refusal(response_data, schema_validator)
@@ -982,6 +1057,10 @@ def create_router_blueprint(
         if switched_off:
             logger.info("%s: the call picks another worker", refusal)
             return None, refusal, True
+        if is_probe and not answered:
+            logger.info("Worker %s refused the probe and stays out as before, next probe in %d s: %s",
+                        target.name, RESET_PROBE_INTERVAL_SECONDS, refusal)
+            return None, refusal, False
         logger.warning(refusal)
         if cooldown_reason is not None and exhaustion is not None:
             seconds, named = exhaustion

@@ -135,6 +135,9 @@ class ClaudeLimitsTracker:
         self.storage_path = storage_path
         self.clock = clock
         self._lock = threading.Lock()
+        # Held from the change of the windows to the end of its write: concurrent runs write the file one at a
+        # time and in the order of their changes (they share one temp path, and the last change must be the file).
+        self._save_lock = threading.Lock()
         self._windows: Dict[str, Dict[str, Any]] = {}
         self._updated_at: Optional[int] = None
         self._load_from_disk()
@@ -164,6 +167,32 @@ class ClaudeLimitsTracker:
         except Exception as e:
             logger.error("Failed to write claude limits to %s: %s", self.storage_path, e)
 
+    def _snapshot(self) -> Dict[str, Any]:
+        """The file's content; called under `_lock`."""
+        return {
+            "updated_at": self._updated_at,
+            "updated_at_iso": _iso(self._updated_at),
+            "windows": {key: dict(window) for key, window in self._windows.items()},
+        }
+
+    def run_answered(self) -> None:
+        """A run has just been answered, so no window refuses calls: a window still recorded `rejected` (the run's
+        event did not describe it, or the run printed no event) is forgotten and counts as unused until a run
+        reports it. Without this a limit reset before its recorded time keeps the node at 0 remaining though it
+        answers."""
+        with self._save_lock:
+            with self._lock:
+                stale = [key for key, window in self._windows.items() if window.get("status") == STATUS_REJECTED]
+                if not stale:
+                    return
+                for key in stale:
+                    del self._windows[key]
+                self._updated_at = int(self.clock())
+                snapshot = self._snapshot()
+            self._save_to_disk(snapshot)
+        logger.info("claude answered a run while %s was recorded rejected: the record is dropped",
+                    ", ".join(stale))
+
     def record(self, info: Any) -> None:
         """Take a run's last `rate_limit_info`. A window the event does not describe keeps its last record."""
         windows = parse_claude_rate_limit(info)
@@ -171,18 +200,15 @@ class ClaudeLimitsTracker:
             logger.warning("claude rate-limit event describes no known window (%s): limits not updated",
                            ", ".join(CLAUDE_WINDOWS))
             return
-        now = self.clock()
-        with self._lock:
-            for key, window in windows.items():
-                self._windows[key] = dict(window, recorded_at=int(now))
-            self._updated_at = int(now)
-            snapshot = {
-                "updated_at": self._updated_at,
-                "updated_at_iso": _iso(self._updated_at),
-                "windows": {key: dict(window) for key, window in self._windows.items()},
-            }
-            group = claude_group(self._windows, now)
-        self._save_to_disk(snapshot)
+        with self._save_lock:
+            now = self.clock()
+            with self._lock:
+                for key, window in windows.items():
+                    self._windows[key] = dict(window, recorded_at=int(now))
+                self._updated_at = int(now)
+                snapshot = self._snapshot()
+                group = claude_group(self._windows, now)
+            self._save_to_disk(snapshot)
         logger.info(
             "Updated claude limits: 5h utilization=%.2f (remaining %.2f of 1.00) wk utilization=%.2f "
             "(remaining %.2f of 1.00) reached=%s",

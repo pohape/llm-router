@@ -657,6 +657,20 @@ window the event does not describe keeps its last record; `unifiedWindows` lacki
 `rateLimitType` / `utilization` / `resetsAt` describe the window they name. The router skips a Claude worker whose
 weekly or 5-hour remaining is 0, exactly as any other worker.
 
+**Reset probe.** A limit may be reset before its recorded time (23.12.2026: the weekly window was reset by hand on
+Anthropic's side, and the router kept skipping `local-claude` for over an hour, because an exhausted worker gets no
+run and so no new numbers). While a Claude worker (`local-claude` or `claude@<host>`) is out for its quota — a
+window at 0 remaining, or "out until the reset" after a usage-limit refusal — the router sends it one ordinary
+request per 30 minutes (`RESET_PROBE_INTERVAL_SECONDS` in `router.py`) before the usual pick; the interval runs
+from the first request that saw the worker exhausted, then from each probe, in the router's memory. Answered: the
+request is served by that worker, its tracker has the run's fresh numbers (a window still recorded `rejected` after
+an answered run is dropped) and the worker is back in selection; the log says `answered the probe`. Refused: the
+request goes on to the usual pick as if the worker had not been tried — no attempt is spent, so the refusal alone
+never sends the request to the paid fallback, and no cooldown or reset record is made or moved; the log says
+`refused the probe`. The cost is that one request per interval waits for the refused run first. Codex and agy
+workers are not probed (`RESET_PROBE_BACKENDS`): Codex reads its usage in the background, agy's quota has no manual
+reset; their "out until the reset" records end at the reset time as before.
+
 **Shared quota.** The login, and so both windows, are shared with every interactive Claude Code session on the same
 account. The tracker sees their usage only through its own runs: between two runs the numbers may be stale, and a
 run sent on stale numbers is refused once with HTTP 429, which keeps the worker out until the reset.

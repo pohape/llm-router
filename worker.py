@@ -187,6 +187,7 @@ def create_claude_blueprint(tracker, claude_config) -> Blueprint:
         try:
             result = execute_claude_prompt(claude_config, prompt, timeout_val, json_schema=body.get("json_schema"),
                                            on_rate_limit=tracker.record)
+            tracker.run_answered()
             return jsonify(result)
         except AgyExecutionError as e:
             message = e.message
