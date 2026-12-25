@@ -96,6 +96,7 @@ class RouterAlerts:
         # worker name -> model names whose rejection by that worker was alerted
         self._model_rejected: Dict[str, Set[str]] = {}
         self._fallback_alerted = False
+        self._no_credits_alerted = False
 
     def _emit(self, text: str) -> None:
         text = redact(text)
@@ -132,6 +133,19 @@ class RouterAlerts:
             f"fallback ({fallback_model}) and spend its balance.\n"
             f"Workers: {workers_state}\n"
             "Told once; re-armed when a worker answers a call."
+        )
+        return True
+
+    def fallback_no_credits(self, fallback_model: str, error: str) -> bool:
+        """The paid fallback refused a call because the account has no money. True if this call sent the alert."""
+        with self._lock:
+            if self._no_credits_alerted:
+                return False
+            self._no_credits_alerted = True
+        self._emit(
+            f"llm-router on {self.router_host}: the paid fallback ({fallback_model}) has no credits; calls that no "
+            f"worker can take fail.\nError: {error.strip()[:ALERT_REJECTION_MAX_CHARS]}\n"
+            "Fix: top up the API account. Told once per router process."
         )
         return True
 

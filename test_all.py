@@ -883,6 +883,72 @@ class TestFallbackServiceTier(unittest.TestCase):
         self.assertEqual([p.get("service_tier") for p in sent], ["flex", None])
         self.assertEqual(result["service_tier"], "default")
 
+    @staticmethod
+    def _flex_busy(headers=None):
+        r = MagicMock()
+        r.status_code = 429
+        body = {"error": {"code": "flex_unavailable", "message": "Flex is busy"}}
+        r.json.return_value = body
+        r.text = json.dumps(body)
+        r.headers = headers or {}
+        return r
+
+    def _run(self, answers):
+        sent, waits = [], []
+        def post(url, headers, json, timeout):
+            sent.append(json.get("service_tier"))
+            return answers[len(sent) - 1]
+        with patch("fallback.requests.post", side_effect=post), patch("fallback._sleep", waits.append), \
+                patch("fallback._jitter", lambda a, b: 1.0):
+            try:
+                result = call_openai_fallback("t", FallbackConfig(api_key="sk-test", service_tier="flex"))
+            except FallbackError as e:
+                result = e
+        return sent, waits, result
+
+    def test_flex_unavailable_retries_on_flex_with_backoff_then_standard(self):
+        ok = self._resp(200, {"choices": [{"message": {"content": "ok"}}], "service_tier": "default"})
+        sent, waits, result = self._run([self._flex_busy()] * 5 + [ok])
+        self.assertEqual(sent, ["flex"] * 5 + [None])
+        self.assertEqual(waits, [30, 60, 120, 240])
+        self.assertEqual(result["service_tier"], "default")
+
+    def test_flex_unavailable_answered_on_a_flex_retry(self):
+        ok = self._resp(200, {"choices": [{"message": {"content": "ok"}}], "service_tier": "flex"})
+        sent, waits, _ = self._run([self._flex_busy(), ok])
+        self.assertEqual((sent, waits), (["flex", "flex"], [30]))
+
+    def test_flex_retry_honours_retry_after_headers(self):
+        ok = self._resp(200, {"choices": [{"message": {"content": "ok"}}]})
+        sent, waits, _ = self._run([self._flex_busy({"retry-after-ms": "1500"}),
+                                    self._flex_busy({"retry-after": "7"}), ok])
+        self.assertEqual(waits, [1.5, 7.0])
+
+    def test_flex_retry_stops_on_x_should_retry_false(self):
+        ok = self._resp(200, {"choices": [{"message": {"content": "ok"}}]})
+        sent, waits, _ = self._run([self._flex_busy({"x-should-retry": "false"}), ok])
+        self.assertEqual((sent, waits), (["flex", None], []))
+
+    def test_no_credits_fails_fast_without_standard_retry(self):
+        broke = self._resp(429, {"error": {"code": "insufficient_quota", "message": "You exceeded your quota"}})
+        sent, waits, err = self._run([broke])
+        self.assertEqual((sent, waits), (["flex"], []))
+        self.assertTrue(err.no_credits)
+
+    def test_no_credits_text_fails_fast_after_flex_retry(self):
+        broke = self._resp(429, {"error": {"message": "No credits remaining on this account"}})
+        sent, waits, err = self._run([self._flex_busy(), broke])
+        self.assertEqual(sent, ["flex", "flex"])
+        self.assertTrue(err.no_credits)
+
+    def test_no_credits_alert_is_sent_once(self):
+        from alerts import RouterAlerts
+        got = []
+        a = RouterAlerts(send=got.append, router_host="r")
+        self.assertTrue(a.fallback_no_credits("gpt-6-luna", "HTTP 429: insufficient_quota"))
+        self.assertFalse(a.fallback_no_credits("gpt-6-luna", "HTTP 429: insufficient_quota"))
+        self.assertEqual(len(got), 1)
+
     def test_429_on_retry_is_an_error(self):
         busy = self._resp(429, {"error": {"message": "Rate limit exceeded"}})
         with patch("fallback.requests.post", return_value=busy) as mock_post:
@@ -4703,6 +4769,43 @@ class TestResetProbe(_ResetProbeHarness, unittest.TestCase):
         self.posted.clear()
         self._calls(app, 4)
         self.assertNotIn("C", self.posted)
+        self.assertNotIn("G1", self.posted)
+
+    def test_agy_worker_out_until_a_far_reset_with_quota_left_is_probed_hourly(self):
+        # 23.12.2026, llm93: "Individual quota reached ... Resets in 145h" while its /limits showed 100 %.
+        from router import STALE_EXHAUSTION_PROBE_INTERVAL_SECONDS
+        app = self._app()
+        self.refusing["g1.example.com"] = (429, "Individual quota reached. Resets in 145h")
+        self._calls(app, 4)
+        client = app.test_client()
+        self.assertEqual([c["host"] for c in client.get("/health").get_json()["workers_exhausted"]],
+                         ["g1.example.com"])
+        self._calls(app, 1)  # the first sight of the exhaustion starts the interval
+        self.now += STALE_EXHAUSTION_PROBE_INTERVAL_SECONDS - 1
+        self.posted.clear()
+        self._calls(app, 4)
+        self.assertNotIn("G1", self.posted)
+        self.now += 1
+        self.posted.clear()
+        self._calls(app, 4)
+        self.assertEqual(self.posted.count("G1"), 1)  # one refused probe, the record unchanged
+        self.assertEqual(len(client.get("/health").get_json()["workers_exhausted"]), 1)
+        self.now += STALE_EXHAUSTION_PROBE_INTERVAL_SECONDS
+        del self.refusing["g1.example.com"]
+        self.posted.clear()
+        self._calls(app, 1)
+        self.assertEqual(self.posted, ["G1"])
+        self.assertEqual(client.get("/health").get_json()["workers_exhausted"], [])
+
+    def test_agy_worker_out_until_the_reset_whose_limits_agree_is_not_probed(self):
+        from router import STALE_EXHAUSTION_PROBE_INTERVAL_SECONDS
+        app = self._app()
+        self.refusing["g1.example.com"] = (429, "Individual quota reached. Resets in 145h")
+        self._calls(app, 4)
+        self.quota["g1.example.com"] = 0.0
+        self.now += STALE_EXHAUSTION_PROBE_INTERVAL_SECONDS
+        self.posted.clear()
+        self._calls(app, 4)
         self.assertNotIn("G1", self.posted)
 
     def test_concurrent_requests_send_one_probe(self):

@@ -538,6 +538,12 @@ RESET_PROBE_INTERVAL_SECONDS = 30 * 60
 # reset by hand; a refusal of theirs is recorded "out until the reset" by the router all the same.
 RESET_PROBE_BACKENDS = (BACKEND_CLAUDE,)
 
+# Any other backend recorded "out until the reset" by a refusal is probed too, at this longer interval, but only while
+# its own /limits reports quota left: the named reset may be far off while the account already has quota (23.12.2026:
+# llm93 refused "Individual quota reached ... Resets in 145h" and was out for six days while its /limits showed
+# 100 %/100 %). A worker whose /limits agrees it is exhausted is not probed.
+STALE_EXHAUSTION_PROBE_INTERVAL_SECONDS = 60 * 60
+
 
 class ResetProbe:
     """When each exhausted worker may next be probed; in memory, per router process.
@@ -551,12 +557,12 @@ class ResetProbe:
         # worker name -> when it was first seen exhausted, or last probed
         self._last: Dict[str, float] = {}
 
-    def due(self, host: str) -> bool:
-        """Whether this request is the probe of `host`: True once per interval, to one caller."""
+    def due(self, host: str, interval: float = RESET_PROBE_INTERVAL_SECONDS) -> bool:
+        """Whether this request is the probe of `host`: True once per `interval`, to one caller."""
         with self._lock:
             now = self.clock()
             last = self._last.get(host)
-            if last is not None and now - last < RESET_PROBE_INTERVAL_SECONDS:
+            if last is not None and now - last < interval:
                 return False
             self._last[host] = now
             return last is not None
@@ -752,6 +758,8 @@ def create_router_blueprint(
             return flask_resp
         except FallbackError as e:
             logger.error("Fallback API also failed: %s", e.message)
+            if e.no_credits:
+                alerts.fallback_no_credits(fb_config.model, e.message)
             error_response: Dict[str, Any] = {
                 "error": "Worker and fallback failed" if worker_error else "No available worker and fallback failed",
                 "fallback_error": e.message,
@@ -872,12 +880,17 @@ def create_router_blueprint(
         probe: Optional[WorkerStatus] = None
         for ws in statuses:
             name = ws.target.name
-            if ws.target.backend not in RESET_PROBE_BACKENDS or not ws.is_online or name in cooling:
+            if not ws.is_online or name in cooling:
                 continue
-            if name not in exhausted and min(ws.quota(quota_group)) > QUOTA_EXHAUSTED_BELOW:
+            quota_left = min(ws.quota(quota_group)) > QUOTA_EXHAUSTED_BELOW
+            if name not in exhausted and quota_left:
                 reset_probe.forget(name)
-            elif probe is None and reset_probe.due(name):
-                probe = ws
+            elif ws.target.backend in RESET_PROBE_BACKENDS:
+                if probe is None and reset_probe.due(name):
+                    probe = ws
+            elif name in exhausted and quota_left:
+                if probe is None and reset_probe.due(name, STALE_EXHAUSTION_PROBE_INTERVAL_SECONDS):
+                    probe = ws
         cooling.update(exhausted)
         ranked = [item for item in ranked if item[0].target.name not in cooling]
         if probe is not None:
@@ -1066,8 +1079,7 @@ def create_router_blueprint(
             logger.info("%s: the call picks another worker", refusal)
             return None, refusal, True
         if is_probe and not answered:
-            logger.info("Worker %s refused the probe and stays out as before, next probe in %d s: %s",
-                        target.name, RESET_PROBE_INTERVAL_SECONDS, refusal)
+            logger.info("Worker %s refused the probe and stays out as before: %s", target.name, refusal)
             return None, refusal, False
         logger.warning(refusal)
         if cooldown_reason is not None and exhaustion is not None:

@@ -242,10 +242,10 @@ def _validate_fallback_config(data: Dict[str, Any]) -> List[Tuple[str, str]]:
 
     raw_timeout = fallback.get("timeout")
     timeout = DEFAULT_TIMEOUT if raw_timeout is None else raw_timeout
-    if isinstance(timeout, int) and 1 <= timeout <= 600:
+    if isinstance(timeout, int) and 1 <= timeout <= 900:
         results.append(("OK", f"Fallback timeout: {timeout}s"))
     else:
-        results.append(("ERROR", f"'fallback.timeout' must be an integer between 1 and 600 (got: {timeout})"))
+        results.append(("ERROR", f"'fallback.timeout' must be an integer between 1 and 900 (got: {timeout})"))
 
     raw_tokens = fallback.get("max_tokens")
     if raw_tokens is not None:
