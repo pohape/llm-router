@@ -599,6 +599,19 @@ class TestFallbackConfig(unittest.TestCase):
         self.assertIsNone(cfg.max_tokens)
         self.assertIsNone(cfg.reasoning_effort)
 
+    def test_fallback_timeout_up_to_900_is_accepted(self):
+        def errors(timeout):
+            data = {
+                "is_worker": False, "is_router": True, "port": 8741,
+                "user": "u", "password": "p",
+                "default_model": "Gemini 4 Hydrogen (High)",
+                "workers": [{"host": "w.example.com", "user": "u", "password": "p", "enabled": True}],
+                "fallback": {"enabled": True, "api_key": "sk-real-1234", "timeout": timeout}
+            }
+            return [msg for lvl, msg in validate_config_data(data) if lvl == "ERROR"]
+        self.assertEqual(errors(900), [])
+        self.assertTrue(any("fallback.timeout" in e for e in errors(901)))
+
     def test_fallback_config_reasoning_effort_valid(self):
         for eff in ("low", "medium", "high"):
             data = {
@@ -980,6 +993,29 @@ class TestRouterFallbackIntegration(unittest.TestCase):
                 self.assertEqual(res.get_json()["source"], "openai-fallback")
                 self.assertEqual(res.headers.get("X-Routed-Worker"), "openai-fallback")
                 self.assertEqual(res.headers.get("X-Routed-Model-Group"), "fallback")
+
+    def _exhausted_fallback_post(self, body):
+        w1 = WorkerTarget("w1.example.com", "u", "p")
+        app = self._make_app_with_fallback([w1], self._make_fb_config())
+        s1 = WorkerStatus(target=w1, is_online=True, status_code=200, gemini_weekly=0.0, gemini_5h=0.5)
+        fb_result = {"status": "SUCCESS", "response": "From fallback", "source": "openai-fallback"}
+        with patch("router.poll_worker_limits", return_value=s1), \
+                patch("router.call_openai_fallback", return_value=fb_result) as fallback:
+            res = app.test_client().post("/router/chat", json=body)
+        return res, fallback
+
+    def test_prompt_cache_key_reaches_the_fallback_call(self):
+        res, fallback = self._exhausted_fallback_post({"prompt": "test", "prompt_cache_key": "leaf-0123456789abcdef"})
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(fallback.call_args.kwargs["prompt_cache_key"], "leaf-0123456789abcdef")
+
+    def test_bad_prompt_cache_key_is_refused_with_400(self):
+        for bad in ("", "   ", 7, ["leaf-x"]):
+            with self.subTest(prompt_cache_key=bad):
+                res, fallback = self._exhausted_fallback_post({"prompt": "test", "prompt_cache_key": bad})
+                self.assertEqual(res.status_code, 400)
+                self.assertIn("prompt_cache_key", res.get_json()["error"])
+                fallback.assert_not_called()
 
     def test_half_offline_half_exhausted_fallback(self):
         """C2: 1 offline + 1 online with weekly=0 → fallback fires."""
@@ -4596,8 +4632,6 @@ class TestTrackerRestart(unittest.TestCase):
             self._check(tracker)
 
 
-if __name__ == "__main__":
-    unittest.main()
 
 
 # ----------------------------------------------------------------------------------------------------------------
@@ -4868,3 +4902,7 @@ class TestClaudeLimitsConcurrentWrites(unittest.TestCase):
         self.assertEqual(on_disk["windows"]["five_hour"]["utilization"],
                          tracker.claude_group()["five_hour_utilization"])
         self.assertEqual(os.listdir(directory), ["claude_limits.json"])
+
+
+if __name__ == "__main__":
+    unittest.main()
