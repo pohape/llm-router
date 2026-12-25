@@ -894,51 +894,33 @@ class TestFallbackServiceTier(unittest.TestCase):
         return r
 
     def _run(self, answers):
-        sent, waits = [], []
+        sent = []
         def post(url, headers, json, timeout):
             sent.append(json.get("service_tier"))
             return answers[len(sent) - 1]
-        with patch("fallback.requests.post", side_effect=post), patch("fallback._sleep", waits.append), \
-                patch("fallback._jitter", lambda a, b: 1.0):
+        with patch("fallback.requests.post", side_effect=post):
             try:
                 result = call_openai_fallback("t", FallbackConfig(api_key="sk-test", service_tier="flex"))
             except FallbackError as e:
                 result = e
-        return sent, waits, result
+        return sent, result
 
-    def test_flex_unavailable_retries_on_flex_with_backoff_then_standard(self):
+    def test_flex_unavailable_goes_to_standard_at_once(self):
         ok = self._resp(200, {"choices": [{"message": {"content": "ok"}}], "service_tier": "default"})
-        sent, waits, result = self._run([self._flex_busy()] * 5 + [ok])
-        self.assertEqual(sent, ["flex"] * 5 + [None])
-        self.assertEqual(waits, [30, 60, 120, 240])
+        sent, result = self._run([self._flex_busy(), ok])
+        self.assertEqual(sent, ["flex", None])
         self.assertEqual(result["service_tier"], "default")
-
-    def test_flex_unavailable_answered_on_a_flex_retry(self):
-        ok = self._resp(200, {"choices": [{"message": {"content": "ok"}}], "service_tier": "flex"})
-        sent, waits, _ = self._run([self._flex_busy(), ok])
-        self.assertEqual((sent, waits), (["flex", "flex"], [30]))
-
-    def test_flex_retry_honours_retry_after_headers(self):
-        ok = self._resp(200, {"choices": [{"message": {"content": "ok"}}]})
-        sent, waits, _ = self._run([self._flex_busy({"retry-after-ms": "1500"}),
-                                    self._flex_busy({"retry-after": "7"}), ok])
-        self.assertEqual(waits, [1.5, 7.0])
-
-    def test_flex_retry_stops_on_x_should_retry_false(self):
-        ok = self._resp(200, {"choices": [{"message": {"content": "ok"}}]})
-        sent, waits, _ = self._run([self._flex_busy({"x-should-retry": "false"}), ok])
-        self.assertEqual((sent, waits), (["flex", None], []))
 
     def test_no_credits_fails_fast_without_standard_retry(self):
         broke = self._resp(429, {"error": {"code": "insufficient_quota", "message": "You exceeded your quota"}})
-        sent, waits, err = self._run([broke])
-        self.assertEqual((sent, waits), (["flex"], []))
+        sent, err = self._run([broke])
+        self.assertEqual(sent, ["flex"])
         self.assertTrue(err.no_credits)
 
-    def test_no_credits_text_fails_fast_after_flex_retry(self):
+    def test_no_credits_text_fails_fast_without_standard_retry(self):
         broke = self._resp(429, {"error": {"message": "No credits remaining on this account"}})
-        sent, waits, err = self._run([self._flex_busy(), broke])
-        self.assertEqual(sent, ["flex", "flex"])
+        sent, err = self._run([broke])
+        self.assertEqual(sent, ["flex"])
         self.assertTrue(err.no_credits)
 
     def test_no_credits_alert_is_sent_once(self):

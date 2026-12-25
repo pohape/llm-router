@@ -1,7 +1,6 @@
 """OpenAI-compatible API fallback for when all workers are unavailable."""
 
 import json
-import random
 import re
 import logging
 import time
@@ -18,19 +17,9 @@ DEFAULT_MODEL = "gpt-4o-mini"
 DEFAULT_TIMEOUT = 120
 VALID_REASONING_EFFORTS = {"low", "medium", "high"}
 
-# Flex has no spare capacity right now (HTTP 429 with error code `flex_unavailable`): retry on Flex after these
-# waits in seconds, each with +-FLEX_RETRY_JITTER, unless the answer names its own wait (`retry-after-ms` /
-# `Retry-After`) or says `x-should-retry: false`; then one call on the standard tier. About 7.5 min in all.
-FLEX_RETRY_DELAYS_SECONDS = (30, 60, 120, 240)
-FLEX_RETRY_JITTER = 0.2
-FLEX_UNAVAILABLE_CODE = "flex_unavailable"
 # The account has no money: retrying on any tier cannot help, the call fails at once.
 NO_CREDITS_CODES = ("insufficient_quota",)
 NO_CREDITS_TEXT = "no credits remaining"
-
-# Indirections for tests.
-_sleep = time.sleep
-_jitter = random.uniform
 
 # USD per 1M tokens: (input, cached input, output) by (model, served service_tier). The one place prices live;
 # a model or tier missing here logs cost_usd=unknown. Reasoning tokens are billed as output (inside completion_tokens).
@@ -68,24 +57,6 @@ def _no_credits(resp: requests.Response) -> bool:
     """The account has no money left: retrying on any tier cannot answer the call."""
     code, text = _error_code_and_text(resp)
     return code in NO_CREDITS_CODES or NO_CREDITS_TEXT in text.lower()
-
-
-def _header(resp: requests.Response, name: str) -> Optional[str]:
-    headers = getattr(resp, "headers", None)
-    value = headers.get(name) if isinstance(headers, dict) or hasattr(headers, "items") else None
-    return value if isinstance(value, str) else None
-
-
-def _retry_wait_seconds(resp: requests.Response, default: float) -> float:
-    """The wait the answer names (`retry-after-ms`, then `Retry-After` in seconds), else `default` +-jitter."""
-    for name, scale in (("retry-after-ms", 0.001), ("retry-after", 1.0)):
-        raw = _header(resp, name)
-        if raw is not None:
-            try:
-                return max(float(raw) * scale, 0.0)
-            except ValueError:
-                pass
-    return default * _jitter(1 - FLEX_RETRY_JITTER, 1 + FLEX_RETRY_JITTER)
 
 
 @dataclass
@@ -299,24 +270,14 @@ def call_openai_fallback(
 
     start_time = time.time()
     resp = _post(url, headers, payload, effective_timeout)
-    if resp.status_code == 429 and config.service_tier:
-        code, _ = _error_code_and_text(resp)
-        delays = list(FLEX_RETRY_DELAYS_SECONDS) if code == FLEX_UNAVAILABLE_CODE else []
-        while resp.status_code == 429 and delays and _header(resp, "x-should-retry") != "false":
-            if _error_code_and_text(resp)[0] != FLEX_UNAVAILABLE_CODE:
-                break
-            wait = _retry_wait_seconds(resp, delays.pop(0))
-            logger.warning("Fallback API answered 429 %s on service_tier=%s; retrying on it in %.1f s",
-                           FLEX_UNAVAILABLE_CODE, config.service_tier, wait)
-            _sleep(wait)
-            resp = _post(url, headers, payload, effective_timeout)
-        if resp.status_code == 429 and not _no_credits(resp):
-            # A tier with spare-capacity semantics (OpenAI Flex) still has no capacity: one call on the provider's
-            # default tier, so the call is answered (at the default price) instead of lost.
-            logger.warning("Fallback API answered 429 on service_tier=%s; one call on the default tier",
-                           config.service_tier)
-            payload.pop("service_tier")
-            resp = _post(url, headers, payload, effective_timeout)
+    if resp.status_code == 429 and config.service_tier and not _no_credits(resp):
+        # A tier with spare-capacity semantics (OpenAI Flex) has no capacity: one call on the provider's default
+        # tier at once, so the call is answered (at the default price) instead of lost. Measured 11-25.12.2026:
+        # 3.4 % of Flex attempts; waiting on Flex would save little and stall the leaf.
+        logger.warning("Fallback API answered 429 on service_tier=%s; one call on the default tier",
+                       config.service_tier)
+        payload.pop("service_tier")
+        resp = _post(url, headers, payload, effective_timeout)
 
     duration_seconds = round(time.time() - start_time, 4)
 
