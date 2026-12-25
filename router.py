@@ -736,6 +736,7 @@ def create_router_blueprint(
         statuses: List[WorkerStatus],
         json_schema: Optional[Dict[str, Any]] = None,
         worker_error: Optional[str] = None,
+        prompt_cache_key: Optional[str] = None,
     ):
         """Attempt OpenAI-compatible fallback API call and return Flask response."""
         logger.info(
@@ -743,7 +744,8 @@ def create_router_blueprint(
             quota_group, fb_config.reasoning_effort
         )
         try:
-            result = call_openai_fallback(prompt, fb_config, json_schema=json_schema)
+            result = call_openai_fallback(prompt, fb_config, json_schema=json_schema,
+                                          prompt_cache_key=prompt_cache_key)
             flask_resp = jsonify(result)
             flask_resp.headers["X-Routed-Worker"] = "openai-fallback"
             flask_resp.headers["X-Routed-Model-Group"] = "fallback"
@@ -806,6 +808,11 @@ def create_router_blueprint(
         prompt = body.get("prompt")
         if not prompt or not isinstance(prompt, str) or not prompt.strip():
             return jsonify({"error": "Missing or empty 'prompt' field in JSON body"}), 400
+
+        # Optional: used only by the paid fallback (OpenAI `prompt_cache_key`); workers ignore it.
+        prompt_cache_key = body.get("prompt_cache_key")
+        if prompt_cache_key is not None and (not isinstance(prompt_cache_key, str) or not prompt_cache_key.strip()):
+            return jsonify({"error": "'prompt_cache_key' must be a non-empty string"}), 400
 
         # The configuration of this call, to its end: a reload of config.yaml counts from the next call.
         live = bp.live
@@ -886,7 +893,7 @@ def create_router_blueprint(
                 alerts.fallback_only(fallback_config.model, _workers_state(statuses, quota_group, cooling, exhausted))
                 return _try_fallback(
                     prompt, fallback_config, quota_group, model,
-                    statuses, json_schema=json_schema
+                    statuses, json_schema=json_schema, prompt_cache_key=prompt_cache_key
                 )
 
             return jsonify({
@@ -926,7 +933,8 @@ def create_router_blueprint(
         if fallback_config:
             return _try_fallback(
                 prompt, fallback_config, quota_group, model,
-                statuses, json_schema=json_schema, worker_error=refusal
+                statuses, json_schema=json_schema, worker_error=refusal,
+                prompt_cache_key=prompt_cache_key
             )
 
         return jsonify({

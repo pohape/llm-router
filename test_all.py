@@ -708,6 +708,42 @@ class TestFallbackAPI(unittest.TestCase):
         self.assertEqual(result["usage"]["prompt_tokens"], 10)
         self.assertEqual(result["usage"]["completion_tokens"], 5)
 
+    def test_openai_fallback_logs_usage_and_cost(self):
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {
+            "id": "c1", "model": "gpt-6-luna-2026-11-01", "service_tier": "flex",
+            "choices": [{"message": {"content": "ok"}}],
+            "usage": {"prompt_tokens": 10000, "completion_tokens": 2000, "total_tokens": 12000,
+                      "prompt_tokens_details": {"cached_tokens": 8000},
+                      "completion_tokens_details": {"reasoning_tokens": 1500}},
+        }
+        with patch("fallback.requests.post", return_value=mock_resp) as post:
+            with self.assertLogs("llm-router.fallback", level="INFO") as logs:
+                call_openai_fallback("Say hello", self._make_config(), prompt_cache_key="leaf-x")
+        self.assertEqual(post.call_args.kwargs["json"]["prompt_cache_key"], "leaf-x")
+        line = [m for m in logs.output if "Fallback API usage" in m][0]
+        # 2000*0.05 + 8000*0.005 + 2000*0.25 per 1M = 0.00064
+        for part in ("service_tier=flex", "prompt_tokens=10000", "cached_tokens=8000", "completion_tokens=2000",
+                     "reasoning_tokens=1500", "cost_usd=0.000640"):
+            self.assertIn(part, line)
+
+    def test_call_cost_default_tier_and_unknown_model(self):
+        from fallback import call_cost_usd
+        usage = normalize_usage({"prompt_tokens": 1_000_000, "completion_tokens": 0,
+                                 "prompt_tokens_details": {"cached_tokens": 1_000_000}})
+        self.assertAlmostEqual(call_cost_usd("gpt-6-luna", None, usage), 0.01)
+        self.assertAlmostEqual(call_cost_usd("gpt-6-luna", "default", usage), 0.01)
+        self.assertIsNone(call_cost_usd("gpt-4o-mini", "default", usage))
+
+    def test_openai_fallback_omits_prompt_cache_key_when_absent(self):
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {"id": "c", "choices": [{"message": {"content": "x"}}], "usage": {}}
+        with patch("fallback.requests.post", return_value=mock_resp) as post:
+            call_openai_fallback("hi", self._make_config())
+        self.assertNotIn("prompt_cache_key", post.call_args.kwargs["json"])
+
     def test_openai_fallback_401(self):
         mock_resp = MagicMock()
         mock_resp.status_code = 401
@@ -3944,7 +3980,7 @@ class _HotSwitchHarness(_RotationHarness):
         return MagicMock(status_code=res.status_code, text=res.get_data(as_text=True), content=res.get_data(),
                          headers={"Content-Type": "application/json"})
 
-    def _fallback(self, prompt, fb_config, json_schema=None):
+    def _fallback(self, prompt, fb_config, json_schema=None, prompt_cache_key=None):
         self.fallback_configs.append(fb_config)
         return {"status": "SUCCESS", "response": "fb", "source": "openai-fallback"}
 

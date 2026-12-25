@@ -1,11 +1,12 @@
 """OpenAI-compatible API fallback for when all workers are unavailable."""
 
 import json
+import re
 import logging
 import time
 import uuid
 from dataclasses import dataclass
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 import requests
 
@@ -15,6 +16,13 @@ DEFAULT_BASE_URL = "https://api.openai.com/v1"
 DEFAULT_MODEL = "gpt-4o-mini"
 DEFAULT_TIMEOUT = 120
 VALID_REASONING_EFFORTS = {"low", "medium", "high"}
+
+# USD per 1M tokens: (input, cached input, output) by (model, served service_tier). The one place prices live;
+# a model or tier missing here logs cost_usd=unknown. Reasoning tokens are billed as output (inside completion_tokens).
+PRICES_PER_1M: Dict[Tuple[str, str], Tuple[float, float, float]] = {
+    ("gpt-6-luna", "flex"): (0.05, 0.005, 0.25),
+    ("gpt-6-luna", "default"): (0.10, 0.01, 0.50),
+}
 
 
 class FallbackError(Exception):
@@ -45,6 +53,7 @@ def normalize_usage(raw_usage: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     if not raw_usage or not isinstance(raw_usage, dict):
         return {
             "input_tokens": 0,
+            "cache_read_tokens": 0,
             "output_tokens": 0,
             "total_tokens": 0,
             "thinking_tokens": 0,
@@ -102,6 +111,28 @@ def normalize_usage(raw_usage: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     }
 
 
+def price_key_model(model: str) -> str:
+    """The priced model a served model id belongs to: the id itself or a dated snapshot of it (`<model>-YYYY-MM-DD`)."""
+    for known, _ in PRICES_PER_1M:
+        if model == known or re.fullmatch(re.escape(known) + r"-\d{4}-\d{2}-\d{2}", model):
+            return known
+    return model
+
+
+def call_cost_usd(model: str, service_tier: Optional[str], usage: Dict[str, Any]) -> Optional[float]:
+    """Cost of one call from its usage; None when the model/tier pair has no price. Cached tokens are part of
+    prompt_tokens and are billed at the cached rate; an absent tier is the provider's default."""
+    if not isinstance(model, str):
+        return None
+    prices = PRICES_PER_1M.get((price_key_model(model), service_tier or "default"))
+    if prices is None:
+        return None
+    p_in, p_cached, p_out = prices
+    cached = usage["cache_read_tokens"]
+    uncached = max(usage["prompt_tokens"] - cached, 0)
+    return (uncached * p_in + cached * p_cached + usage["completion_tokens"] * p_out) / 1_000_000
+
+
 def schema_is_strict_compatible(schema: Any) -> bool:
     """OpenAI strict structured output needs every object to list all its properties in `required`
     and to set `additionalProperties: false`. The router refuses any other schema (HTTP 400), so the
@@ -145,6 +176,7 @@ def call_openai_fallback(
     prompt: str,
     config: FallbackConfig,
     json_schema: Optional[Dict[str, Any]] = None,
+    prompt_cache_key: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Call OpenAI-compatible chat completions API as a fallback.
 
@@ -153,6 +185,8 @@ def call_openai_fallback(
         config: Fallback configuration with API key, base URL, model, etc.
         json_schema: Optional JSON schema of the answer (the same field the agy worker takes); sent as
             structured output, the parsed object comes back in `structured_output`.
+        prompt_cache_key: Optional; sent verbatim as OpenAI's `prompt_cache_key`, which routes calls sharing a
+            prompt prefix to the same cache (better cached-input hit rate).
 
     The timeout is config.timeout in full: the fallback has its own time budget, independent of the
     request's `timeout` (which bounds each worker attempt) and of the time already spent on workers.
@@ -203,6 +237,9 @@ def call_openai_fallback(
         "Calling fallback API: url=%s, model=%s, prompt_len=%d, timeout=%ds, effort=%s, service_tier=%s",
         url, config.model, len(prompt), effective_timeout, effective_effort, config.service_tier
     )
+
+    if prompt_cache_key:
+        payload["prompt_cache_key"] = prompt_cache_key
 
     if config.service_tier:
         payload["service_tier"] = config.service_tier
@@ -272,13 +309,20 @@ def call_openai_fallback(
     conv_id = str(data.get("id") or uuid.uuid4())
     normalized_usage = normalize_usage(data.get("usage"))
 
+    served_model = data.get("model", config.model)
+    cost = call_cost_usd(served_model, data.get("service_tier"), normalized_usage)
     logger.info(
-        "Fallback API success: model=%s, service_tier=%s, duration=%.2fs, total_tokens=%d, thinking_tokens=%d",
-        data.get("model", config.model),
+        "Fallback API usage: model=%s, service_tier=%s, duration=%.2fs, prompt_tokens=%d, cached_tokens=%d, "
+        "completion_tokens=%d, reasoning_tokens=%d, cost_usd=%s, prompt_cache_key=%s",
+        served_model,
         data.get("service_tier"),
         duration_seconds,
-        normalized_usage["total_tokens"],
-        normalized_usage["thinking_tokens"]
+        normalized_usage["prompt_tokens"],
+        normalized_usage["cache_read_tokens"],
+        normalized_usage["completion_tokens"],
+        normalized_usage["thinking_tokens"],
+        "unknown" if cost is None else f"{cost:.6f}",
+        prompt_cache_key,
     )
 
     result: Dict[str, Any] = {
