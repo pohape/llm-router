@@ -235,7 +235,7 @@ A router instance is the single source of truth about its workers and adds:
 | `poller_stale` | present (and `true`) only when no poll cycle has completed for more than 5 minutes |
 | `mode` | present only in rotation mode: `"rotation"` (see "Rotation mode") |
 
-`status` is `degraded` when `workers_in_cooldown` or `workers_offline` is not empty, `poller_stale` is set or `fallback_only` is `true`; `workers_exhausted` alone keeps it `ok`. A worker that is switched off is in none of the three lists (its cooldown or exhaustion record is kept and shown again when it is switched on). The HTTP code stays 200. Times are UTC. Nothing from the config but worker host names is shown.
+`status` is `degraded` when `workers_in_cooldown` or `workers_offline` is not empty, `poller_stale` is set or `fallback_only` is `true` while a worker is switched on or the fallback is off (every worker switched off by config with the fallback on is `ok`: the state is intended and a route is left); `workers_exhausted` alone keeps it `ok`. A worker that is switched off is in none of the three lists (its cooldown or exhaustion record is kept and shown again when it is switched on). The HTTP code stays 200. Times are UTC. Nothing from the config but worker host names is shown.
 ```json
 {
   "status": "degraded",
@@ -777,8 +777,8 @@ curl -s localhost:8741/health       # every component with its switch, as in for
 - `fallback.enabled: false` is "no paid API at all": a call that no worker can take fails with the errors of a
   router without a `fallback` block, HTTP 503 `No available workers with sufficient quota`, or HTTP 502 with the
   worker's refusal after the refusals;
-- with every worker switched off the router has `fallback_only: true` (`degraded`): calls go to the paid API, or
-  fail with HTTP 503 when it is off too.
+- with every worker switched off the router has `fallback_only: true`: calls go to the paid API and `status`
+  stays `ok`, or they fail with HTTP 503 when it is off too (`degraded`).
 
 **What a switch does not lose.** Everything known about a worker's quota is kept across switching it off and
 on: the router's records (out until the reset at ..., a refusal cooldown, the alert latches) are keyed by the

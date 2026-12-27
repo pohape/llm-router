@@ -4144,6 +4144,22 @@ class TestHotSwitchWorkers(_HotSwitchHarness, unittest.TestCase):
         health = self._health()
         self.assertIs(health["fallback_only"], True)
         self.assertEqual(health["workers_total"], 0)
+        self.assertEqual(health["status"], "ok")  # off on purpose and the fallback is left: not a fault
+
+    def test_every_worker_and_the_fallback_switched_off_is_degraded(self):
+        self._write(agy={"enabled": False}, codex={"enabled": False}, claude={"enabled": False},
+                    workers=[dict(self.G1, enabled=False), dict(self.G2, enabled=False)],
+                    fallback=dict(self.FALLBACK, enabled=False))
+        health = self._health()
+        self.assertEqual((health["status"], health["fallback_only"]), ("degraded", True))
+
+    def test_only_enabled_worker_in_cooldown_is_degraded_with_others_switched_off(self):
+        self._write(agy={"enabled": False}, claude={"enabled": False},
+                    workers=[dict(self.G1, enabled=False), dict(self.G2, enabled=False)])
+        self.refusing = {"local-codex": (502, _RefusalHarness.ELIGIBILITY)}
+        self._calls(self.app, 1)
+        health = self._health()
+        self.assertEqual((health["status"], health["fallback_only"]), ("degraded", True))
 
     def test_rotation_order_across_a_switch_has_no_skip_and_no_double(self):
         self.assertEqual(self._calls(self.app, 2), ["L", "C"])  # K is next

@@ -9,7 +9,8 @@ from flask import Flask, jsonify
 
 from alerts import telegram_sender
 from auth import setup_auth
-from config import DEFAULT_CONFIG_PATH, AppConfig, ConfigReloader, load_config, resolve_agy_binary
+from config import (DEFAULT_CONFIG_PATH, FALLBACK_COMPONENT_NAME, AppConfig, ConfigReloader, load_config,
+                    resolve_agy_binary)
 from claude_limits import ClaudeLimitsTracker
 from codex_limits import CodexLimitsTracker
 from limiter import LimitsTracker
@@ -79,7 +80,11 @@ def create_app(config: Optional[AppConfig] = None, reloader: Optional[ConfigRelo
                 for w in body["workers_in_cooldown"] + body["workers_exhausted"] + body["workers_offline"]
             }
             body["fallback_only"] = all(host in unavailable for host in hosts)
-            if body["workers_in_cooldown"] or body["workers_offline"] or stale or body["fallback_only"]:
+            # Every worker switched off by config with the fallback on is the intended state, not a fault: the
+            # route that is left takes the calls. With the fallback off too nothing can take a call.
+            off_on_purpose = not hosts and dict(live["config"].components).get(FALLBACK_COMPONENT_NAME, False)
+            if (body["workers_in_cooldown"] or body["workers_offline"] or stale
+                    or (body["fallback_only"] and not off_on_purpose)):
                 body["status"] = "degraded"
         return jsonify(body)
 
